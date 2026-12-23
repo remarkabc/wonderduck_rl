@@ -1,0 +1,5 @@
+# Wonderduck robot assets are byte-exact hash-checked (see
+# src/mjlab_microduck/wonderduck/robot/resources.py). Git must never apply
+# CRLF/LF normalization to them: core.autocrlf=true on Windows would corrupt
+# the SHA256 checks (BAM_CALIBRATION_SHA256 and model_identity()).
+src/mjlab_microduck/wonderduck/robot/wonderduck/** -text

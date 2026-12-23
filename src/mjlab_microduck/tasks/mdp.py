@@ -7206,12 +7206,12 @@ def _lateral_axis_z(quat: torch.Tensor) -> torch.Tensor:
 def _head_top_down(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
     """True where the head-top axis points at the floor (dot with -z > min)."""
     if not hasattr(env, "_roulade_head_body_id"):
-        ids, _ = asset.find_bodies("jaw_soft")
+        head_body = getattr(env, "_roulade_head_body", "jaw_soft")  # microduck default
+        ids, _ = asset.find_bodies(head_body)
         env._roulade_head_body_id = ids[0]
     q = asset.data.body_link_quat_w[:, env._roulade_head_body_id]
     w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
-    a, b, c = _HEAD_TOP_AXIS
-    # z-component of R(q) @ axis_local
+    a, b, c = getattr(env, "_roulade_head_axis", _HEAD_TOP_AXIS)    # microduck default
     axis_world_z = (
         2.0 * (x * z - w * y) * a + 2.0 * (y * z + w * x) * b + (1.0 - 2.0 * (x * x + y * y)) * c
     )

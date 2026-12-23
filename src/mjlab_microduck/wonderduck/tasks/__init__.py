@@ -16,7 +16,18 @@ from .wonderduck_sitstand_env_cfg import make_sitstand_config
 from .action_exploration import SitStandRunner
 from .wonderduck_velstand_env_cfg import make_velstand_config
 from .wonderduck_velocity_env_cfg import make_velocity_config
+from .wonderduck_roulade_env_cfg import make_roulade_config
 
+_roulade_env, _roulade_agent = make_roulade_config()
+_roulade_play_env, _ = make_roulade_config(play=True)
+
+register_mjlab_task(
+    task_id="Mjlab-Roulade-Flat-Wonderduck",
+    env_cfg=_roulade_env,
+    play_env_cfg=_roulade_play_env,
+    rl_cfg=_roulade_agent,
+    runner_cls=WonderduckOnPolicyRunner,
+)
 
 _stand_env, _stand_agent = make_stand_config()
 _stand_play_env, _ = make_stand_config(play=True)
