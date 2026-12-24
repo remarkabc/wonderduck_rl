@@ -31,10 +31,11 @@ from mjlab_microduck.wonderduck.robot.wonderduck_constants import (
 from mjlab_microduck.wonderduck.tasks.geometry import HEAD_BODY_NAMES
 
 # World-up expressed in ``head_roll``'s LOCAL frame at HOME (the wonderduck
-# equivalent of the microduck ``_HEAD_TOP_AXIS``). RE-MEASURE before training
-# with ``scripts/measure_roulade_head_axis.py``; the microduck value below is
-# only a placeholder so the module imports cleanly.
-WONDERDUCK_HEAD_TOP_AXIS = (0.882, 0.0, 0.471)  # TODO: measure for wonderduck
+# equivalent of the microduck ``_HEAD_TOP_AXIS``). Measured at HOME with
+# ``scripts/measure_roulade_head_axis.py`` (world = R @ local, so this is
+# R.T @ +z). Feeds mdp._head_top_down -> the head-top latch that gates the
+# landing annuity, so it must be the wonderduck measurement, not microduck's.
+WONDERDUCK_HEAD_TOP_AXIS = (0.0613, 0.0, 0.9981)
 
 # Head collision geoms the "ground" contact profile adds (add_ground_contacts).
 _WONDERDUCK_HEAD_GEOM_PATTERN = (
@@ -101,6 +102,13 @@ def make_roulade_config(*, play=False):
     reset = cfg.events["set_roulade_state"].params
     reset["standing_z_min"] = z - 0.005
     reset["standing_z_max"] = z + 0.005
+    # Height gates below the standing reference also track wonderduck's home
+    # height: delta = WONDERDUCK_HOME_BASE_HEIGHT - microduck STAND_Z (0.115).
+    delta = z - 0.115
+    reset["midroll_z_min"] += delta
+    reset["midroll_z_max"] += delta
+    cfg.rewards["arrival_damping"].params["height_low"] += delta
+    cfg.rewards["arrival_damping"].params["height_high"] += delta
 
     # 5. Head CoM randomization + foot friction use wonderduck conventions.
     cfg.events["randomize_head_com"].params["asset_cfg"].body_names = HEAD_BODY_NAMES
