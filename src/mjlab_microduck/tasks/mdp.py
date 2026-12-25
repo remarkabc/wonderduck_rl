@@ -4743,6 +4743,16 @@ def face_down_prob_curriculum(
 
 class VelocityCommandCommandOnly(UniformVelocityCommand):
     """Like UniformVelocityCommand but only draws the command arrows (no actual velocity arrows)."""
+    def create_gui(self, *args, **kwargs) -> None:
+        """Skip joystick GUI for tasks with near-zero commands."""
+        upper_bounds = (
+            self.cfg.ranges.lin_vel_x[1],
+            self.cfg.ranges.lin_vel_y[1],
+            self.cfg.ranges.ang_vel_z[1],
+        )
+        if any(bound < 0.1 for bound in upper_bounds):
+            return
+        super().create_gui(*args, **kwargs)
 
     def _resample_command(self, env_ids: torch.Tensor) -> None:
         super()._resample_command(env_ids)

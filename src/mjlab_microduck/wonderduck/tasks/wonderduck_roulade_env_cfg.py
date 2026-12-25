@@ -28,6 +28,7 @@ from mjlab_microduck.wonderduck.robot.wonderduck_constants import (
     WONDERDUCK_HOME_BASE_HEIGHT,
     make_wonderduck_contact_robot_cfg,
 )
+from mjlab_microduck.wonderduck.robot.wonderduck_contact import foot_collision_geom_names
 from mjlab_microduck.wonderduck.tasks.geometry import HEAD_BODY_NAMES
 
 # World-up expressed in ``head_roll``'s LOCAL frame at HOME (the wonderduck
@@ -113,6 +114,9 @@ def make_roulade_config(*, play=False):
     # 5. Head CoM randomization + foot friction use wonderduck conventions.
     cfg.events["randomize_head_com"].params["asset_cfg"].body_names = HEAD_BODY_NAMES
     cfg.events["foot_friction"].params["ranges"] = (0.4, 1.5)
+    cfg.events["foot_friction"].params["asset_cfg"].geom_names = tuple(
+        name for side in ("left", "right") for name in foot_collision_geom_names(side)
+    )
 
     cfg.scene.num_envs = cfg.scene.terrain.num_envs = 1 if play else 4096
     cfg.seed = agent.seed = 42
