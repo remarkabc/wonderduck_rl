@@ -287,6 +287,19 @@ def run_export(task_id: str, cfg: ExportConfig) -> ExportResult:
     metadata.update(_provenance_metadata(task_id, resume_path))
     attach_metadata_to_onnx(onnx_path, metadata)
 
+    # mjlab's attach_metadata_to_onnx writes list values via list_to_csv_str
+    # with decimals=3, which rounds default_joint_pos (the HOME reference) to
+    # three decimals. robotd's joint_home() requires all loaded networks to
+    # agree within 1e-6, so a rounded HOME makes the bundle refuse to load
+    # ("loaded networks use different HOME references"). Re-write it at full
+    # precision.
+    import onnx
+    _model = onnx.load(onnx_path)
+    for _entry in _model.metadata_props:
+        if _entry.key == "default_joint_pos":
+            _entry.value = ",".join(repr(float(_x)) for _x in metadata["default_joint_pos"])
+    onnx.save(_model, onnx_path)
+
     print(f"Written {onnx_path}")
 
     env.close()
