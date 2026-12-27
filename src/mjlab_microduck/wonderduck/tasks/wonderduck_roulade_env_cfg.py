@@ -12,12 +12,14 @@ resets and symmetry, with the microduck-only geometry swapped for wonderduck:
   * head-top axis: re-measured for the wonderduck ``head_roll`` body.
 """
 
+import math
 from copy import deepcopy
 from dataclasses import replace
 
-from mjlab.managers import EventTermCfg
+from mjlab.managers import CurriculumTermCfg, EventTermCfg, RewardTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
+from mjlab_microduck.tasks import mdp as microduck_mdp
 from mjlab_microduck.tasks.microduck_roulade_env_cfg import (
     MicroduckRouladeRlCfg,
     make_microduck_roulade_env_cfg,
@@ -111,11 +113,80 @@ def make_roulade_config(*, play=False):
     cfg.rewards["arrival_damping"].params["height_low"] += delta
     cfg.rewards["arrival_damping"].params["height_high"] += delta
 
+    # 4b. Élan / momentum bootstrap for STANDING spawns. Diagnostics at iter
+    # 4621: the second half is solved (landing_composite 2.52, sharp 1.26) but
+    # standing spawns stall head-down — roulade_progress 0.94 and
+    # roulade_head_pivot 0.10. head_roll (0.19 kg) + rear_module (0.13 kg) are
+    # a heavy pivot/counterweight, so a standstill roll-over is too costly to
+    # discover. Stage 0 gives standing spawns a forward base velocity + forward
+    # pitch nudge to bootstrap discovery; section 8 then ANNEALS this élan to
+    # zero, because the real runtime (`robot do roulade`) always starts from a
+    # standstill with no momentum to hand off.
+    reset["forward_vel_range"] = (0.0, 0.25)
+    reset["standing_omega_range"] = (0.0, 1.5)
+
     # 5. Head CoM randomization + foot friction use wonderduck conventions.
     cfg.events["randomize_head_com"].params["asset_cfg"].body_names = HEAD_BODY_NAMES
     cfg.events["foot_friction"].params["ranges"] = (0.4, 1.5)
     cfg.events["foot_friction"].params["asset_cfg"].geom_names = tuple(
         name for side in ("left", "right") for name in foot_collision_geom_names(side)
+    )
+
+    # 6. Wonderduck retune: microduck's action_rate ramp to -0.4 crushes the
+    # roll on wonderduck (Episode_Reward/action_rate_l2 ~ -0.77 at weight -0.4,
+    # roll stalls at ~1/3 of a turn), while flat -0.1 breeds violence (raw
+    # action rate ~9.3, roulade_sagittal ~ -0.38). Use the middle: ramp to -0.2
+    # and cap there instead of stepping up to -0.4.
+    cfg.curriculum["action_rate_weight"].params["weight_stages"] = [
+        {"step": 0,          "weight": -0.1},
+        {"step": 1500 * 24,  "weight": -0.2},
+        {"step": 3000 * 24,  "weight": -0.2},
+    ]
+
+    # 7. Head-pivot shaping retune. Wonderduck's head_roll is the heaviest body
+    # (0.19 kg) and the over-the-head pivot is expensive, so the dense
+    # head-contact signal matters — but the earlier flat weight boost to 1.5
+    # did NOT move it (roulade_head_pivot ~0.10 at iter 4621): the term is
+    # gated by clamp(ω_fwd / rate_norm), so at the head-down stall (ω≈0) it
+    # pays 0 and gives no gradient to START the pivot. The lever is the gate,
+    # not the weight: lower rate_norm 2.0 -> 1.0 (doubles ∂reward/∂ω at small
+    # rotation) and open the window earlier (angle_lo 30° -> 15°). Keep 1.5.
+    cfg.rewards["roulade_head_pivot"].weight = 1.5
+    cfg.rewards["roulade_head_pivot"].params["rate_norm"] = 1.0
+    cfg.rewards["roulade_head_pivot"].params["angle_lo"] = math.radians(15.0)
+
+    # 8. Anneal the élan to zero so the FINAL policy rolls from a standstill.
+    # The runtime has no walk→roulade hand-off: `robot do roulade` always starts
+    # from standing with zero momentum, so an élan-dependent checkpoint is not
+    # deployable. Keep the stage-0 élan to bootstrap the roll, then ramp it out
+    # (event_param_curriculum mutates the live reset term).
+    cfg.curriculum["roulade_elan"] = CurriculumTermCfg(
+        func=microduck_mdp.event_param_curriculum,
+        params={
+            "event_name": "set_roulade_state",
+            "param_stages": [
+                {"step": 0,         "params": {"forward_vel_range": (0.0, 0.25), "standing_omega_range": (0.0, 1.5)}},
+                {"step": 4000 * 24, "params": {"forward_vel_range": (0.0, 0.08), "standing_omega_range": (0.0, 0.4)}},
+                {"step": 7000 * 24, "params": {"forward_vel_range": (0.0, 0.0),  "standing_omega_range": (0.0, 0.0)}},
+            ],
+        },
+    )
+
+    # 9. Tripod-break shaping (standstill deployability). The stall is a
+    # head+feet tripod at ~90-120° with ω≈0; a roll needs the feet OFF the floor
+    # (tuck/kick) to pivot over the heavy head. Pay the (head-contact ×
+    # feet-off × forward-rate) combo in the over-the-head window — rate-gated so
+    # a motionless headstand cannot farm it. Complements the head_pivot retune.
+    cfg.rewards["roulade_feet_off"] = RewardTermCfg(
+        func=microduck_mdp.roulade_feet_off,
+        weight=0.5,
+        params={
+            "feet_sensor_name": "feet_ground_contact",
+            "head_sensor_name": "head_ground_contact",
+            "angle_lo": math.radians(60.0),
+            "angle_hi": math.radians(180.0),
+            "rate_norm": 1.0,
+        },
     )
 
     cfg.scene.num_envs = cfg.scene.terrain.num_envs = 1 if play else 4096

@@ -7321,6 +7321,7 @@ def reset_roulade_state(
     standing_z_max: float = 0.12,
     standing_tilt_max: float = 0.0,
     forward_vel_range: tuple = (0.0, 0.0),
+    standing_omega_range: tuple = (0.0, 0.0),
     midroll_pitch_min: float = math.radians(50.0),
     midroll_pitch_max: float = math.radians(185.0),
     midroll_z_min: float = 0.05,
@@ -7336,7 +7337,10 @@ def reset_roulade_state(
     HOME joints (left from reset_robot_joints), z in [standing_z_min, _max].
     ``forward_vel_range`` is the élan hook: a per-env forward base velocity
     (body x, mapped to world through the spawn yaw) sampled uniformly — 0 for
-    a standstill roll, widen it later to train rolls out of a walk.
+    a standstill roll, widen it later to train rolls out of a walk. The
+    companion ``standing_omega_range`` adds a forward pitch angular momentum
+    (body +y) to standing spawns — the rotational élan that breaks the
+    head-down tripod when a standstill roll-over is too costly to discover.
 
     Mid-roll bucket: pitched ``midroll_pitch_min..max`` into the roll (90° =
     on the head, 180° = on the back), random yaw, legs lerped HOME→tuck by a
@@ -7432,6 +7436,17 @@ def reset_roulade_state(
         env.sim.data.qvel[stand_env_ids, 0] = vx * torch.cos(yaw_s)
         env.sim.data.qvel[stand_env_ids, 1] = vx * torch.sin(yaw_s)
 
+    # Élan hook (angular): forward pitch momentum for STANDING spawns, same
+    # body +y axis as the mid-roll bucket. (0, 0) = disabled. Gives a standing
+    # start the rotation it cannot build from rest against a heavy head.
+    if len(stand_env_ids) > 0 and standing_omega_range[1] > 0.0:
+        omega_s = (
+            torch.rand(len(stand_env_ids), device=env.device)
+            * (standing_omega_range[1] - standing_omega_range[0])
+            + standing_omega_range[0]
+        )
+        env.sim.data.qvel[stand_env_ids, 4] = _ROULADE_FWD_SIGN * omega_s
+
     # Progress accounting: standing starts at 0, mid-roll at the spawn pitch.
     spawn_angle = torch.where(is_mid, mid_pitch, torch.zeros_like(mid_pitch))
     accum[env_ids] = spawn_angle
@@ -7505,6 +7520,40 @@ def roulade_head_pivot(
     rate = torch.clamp(torch.nan_to_num(omega_fwd, nan=0.0) / rate_norm, 0.0, 1.0)
     top = 0.3 + 0.7 * _head_top_down(env, asset).float()
     return contact * in_window * rate * top
+
+
+def roulade_feet_off(
+    env: ManagerBasedRlEnv,
+    feet_sensor_name: str = "feet_ground_contact",
+    head_sensor_name: str = "head_ground_contact",
+    angle_lo: float = math.radians(60.0),
+    angle_hi: float = math.radians(180.0),
+    rate_norm: float = 1.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward lifting the feet while the head is planted and rotating forward.
+
+    The standstill stall (the deployable entry for ``robot do roulade``) is a
+    head+feet tripod at ~90-120° with ω≈0. A roll needs the feet OFF the floor
+    (tuck/kick) so the body pivots over the head. This term pays the
+    (head-contact × feet-off × forward-rate) combination in the over-the-head
+    window, giving the dense gradient that steers the pivot toward the tucked
+    configuration. Rate-gated like ``roulade_head_pivot`` so a motionless
+    headstand cannot farm it (a parked robot has ω_fwd ≈ 0 and earns nothing).
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+
+    head_contact = _sensor_any_contact(env, head_sensor_name)
+    feet_contact = _sensor_any_contact(env, feet_sensor_name)
+    if head_contact is None or feet_contact is None:
+        return torch.zeros(env.num_envs, device=env.device)
+
+    in_window = ((accum > angle_lo) & (accum < angle_hi)).float()
+    omega_fwd = _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1]
+    rate = torch.clamp(torch.nan_to_num(omega_fwd, nan=0.0) / rate_norm, 0.0, 1.0)
+    return (head_contact & ~feet_contact).float() * in_window * rate
 
 
 def roulade_landing_composite(
