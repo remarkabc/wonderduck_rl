@@ -16,7 +16,7 @@ import math
 from copy import deepcopy
 from dataclasses import replace
 
-from mjlab.managers import CurriculumTermCfg, EventTermCfg, RewardTermCfg
+from mjlab.managers import CurriculumTermCfg, EventTermCfg, MetricsTermCfg, RewardTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
 from mjlab_microduck.tasks import mdp as microduck_mdp
@@ -51,6 +51,12 @@ def _set_roulade_head(env, env_ids, *, head_body, head_axis):
     del env_ids
     env._roulade_head_body = head_body
     env._roulade_head_axis = tuple(head_axis)
+
+
+def _set_roulade_diag_groups(env, env_ids, *, groups):
+    """Startup event: servo-joint index groups for the per-group limit-hit metric."""
+    del env_ids
+    env._roulade_dof_groups = {name: tuple(ids) for name, ids in groups.items()}
 
 
 def make_roulade_config(*, play=False):
@@ -150,8 +156,12 @@ def make_roulade_config(*, play=False):
     # gated by clamp(ω_fwd / rate_norm), so at the head-down stall (ω≈0) it
     # pays 0 and gives no gradient to START the pivot. The lever is the gate,
     # not the weight: lower rate_norm 2.0 -> 1.0 (doubles ∂reward/∂ω at small
-    # rotation) and open the window earlier (angle_lo 30° -> 15°). Keep 1.5.
-    cfg.rewards["roulade_head_pivot"].weight = 1.5
+    # rotation) and open the window earlier (angle_lo 30° -> 15°).
+    # Sim2real run 2: hardware stalls head-down at 60-90° because the policy
+    # never learned to tuck/kick off the floor (feet_off ~0.027), so raise the
+    # tuck/pivot weights to FORCE the leg kick that generates the angular
+    # momentum. head_pivot weight 1.5 -> 2.0.
+    cfg.rewards["roulade_head_pivot"].weight = 2.0
     cfg.rewards["roulade_head_pivot"].params["rate_norm"] = 1.0
     cfg.rewards["roulade_head_pivot"].params["angle_lo"] = math.radians(15.0)
 
@@ -177,9 +187,11 @@ def make_roulade_config(*, play=False):
     # (tuck/kick) to pivot over the heavy head. Pay the (head-contact ×
     # feet-off × forward-rate) combo in the over-the-head window — rate-gated so
     # a motionless headstand cannot farm it. Complements the head_pivot retune.
+    # Sim2real run 2: boost weight 0.5 -> 1.5 so the policy is forced to actually
+    # kick the feet off the floor (it was ~0.027, never learned).
     cfg.rewards["roulade_feet_off"] = RewardTermCfg(
         func=microduck_mdp.roulade_feet_off,
-        weight=0.5,
+        weight=1.5,
         params={
             "feet_sensor_name": "feet_ground_contact",
             "head_sensor_name": "head_ground_contact",
@@ -188,6 +200,64 @@ def make_roulade_config(*, play=False):
             "rate_norm": 1.0,
         },
     )
+
+    # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
+    #     Measurement-only: no effect on the reward or the policy. Joint group
+    #     indices are canonical servo indices (wonderduck has 14 limited hinges,
+    #     no passive joints): ankle=(4,13) knee=(3,12) hip=(0,1,2,9,10,11)
+    #     neck=(5,6,7,8). The standing/midroll split also writes
+    #     Metrics/mean_reward_* and phase splits into extras['log']
+    #     (MetricsManager cannot condition on spawn type).
+    cfg.events["set_roulade_diag_groups"] = EventTermCfg(
+        func=_set_roulade_diag_groups,
+        mode="startup",
+        params={
+            "groups": {
+                "ankle": (4, 13),
+                "knee": (3, 12),
+                "hip": (0, 1, 2, 9, 10, 11),
+                "neck": (5, 6, 7, 8),
+            }
+        },
+    )
+    _diag_metrics = {
+        "diag/omega_at_head_contact": dict(
+            func=microduck_mdp.roulade_diag_omega_at_head, reduce="last"
+        ),
+        "diag/omega_peak": dict(
+            func=microduck_mdp.roulade_diag_omega_peak, reduce="last"
+        ),
+        "diag/omega_decay_60_90": dict(
+            func=microduck_mdp.roulade_diag_omega_decay_60_90, reduce="last"
+        ),
+        "diag/action_saturation": dict(
+            func=microduck_mdp.roulade_diag_action_saturation, reduce="mean"
+        ),
+        "diag/dof_limit_hits_ankle": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 0}, reduce="last",
+        ),
+        "diag/dof_limit_hits_knee": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 1}, reduce="last",
+        ),
+        "diag/dof_limit_hits_hip": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 2}, reduce="last",
+        ),
+        "diag/dof_limit_hits_neck": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 3}, reduce="last",
+        ),
+        "diag/stall_rate": dict(
+            func=microduck_mdp.roulade_diag_stall, reduce="last"
+        ),
+        "diag/split_reward": dict(
+            func=microduck_mdp.roulade_diag_split_reward, reduce="last"
+        ),
+    }
+    for _name, _kw in _diag_metrics.items():
+        cfg.metrics[_name] = MetricsTermCfg(**_kw)
 
     cfg.scene.num_envs = cfg.scene.terrain.num_envs = 1 if play else 4096
     cfg.seed = agent.seed = 42

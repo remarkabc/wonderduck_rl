@@ -69,13 +69,22 @@ def main() -> None:
     policy = runner.get_inference_policy(device=device)
 
     ep_completed = torch.zeros(args.num_envs, dtype=torch.bool, device=device)
-    rows: list[tuple[float, bool, bool, float, float]] = []  # deg, latch, done, upright, z
+    sat_acc = torch.zeros(args.num_envs, device=device)
+    sat_cnt = torch.zeros(args.num_envs, device=device)
+    # deg, latch, done, upright, z, min_accum_deg, peak_omega, gate_step,
+    # omega_at_head, omega_decay, dof_hits(ankle,knee,hip,neck), stall, action_sat
+    rows: list[tuple] = []
 
     while len(rows) < args.episodes:
         obs = env.get_observations()
         with torch.no_grad():
             actions = policy(obs)
         _obs, _rew, dones, _extras = env.step(actions)
+
+        # Accumulate action saturation over the episode (mean at episode end).
+        sat = microduck_mdp.roulade_diag_action_saturation(env.unwrapped)
+        sat_acc += sat
+        sat_cnt += 1
 
         _, max_accum, _ = microduck_mdp._roulade_state(env.unwrapped)
         latch = env.unwrapped._roulade_head_latch
@@ -90,6 +99,13 @@ def main() -> None:
                 asset.data.root_link_pos_w[:, 2]
                 - env.unwrapped.scene.terrain.env_origins[:, 2]
             )
+            min_accum = env.unwrapped._roulade_min_accum
+            peak_omega = env.unwrapped._roulade_peak_omega
+            gate_step = env.unwrapped._roulade_gate_step
+            omega_at_head = env.unwrapped._roulade_omega_at_head
+            omega_decay = env.unwrapped._roulade_omega_decay
+            dof_hits = env.unwrapped._roulade_dof_hits
+            stall = microduck_mdp.roulade_diag_stall(env.unwrapped)
             for i in ids.cpu().tolist():
                 rows.append(
                     (
@@ -98,11 +114,25 @@ def main() -> None:
                         bool(ep_completed[i]),
                         float(upright[i]),
                         float(z[i]),
+                        math.degrees(float(min_accum[i])),
+                        float(peak_omega[i]),
+                        int(gate_step[i]),
+                        float(omega_at_head[i]),
+                        float(omega_decay[i]),
+                        int(dof_hits[i, 0]),
+                        int(dof_hits[i, 1]),
+                        int(dof_hits[i, 2]),
+                        int(dof_hits[i, 3]),
+                        int(stall[i]),
+                        float(sat_acc[i] / max(float(sat_cnt[i]), 1.0)),
                     )
                 )
             ep_completed[ids] = False
+            sat_acc[ids] = 0.0
+            sat_cnt[ids] = 0.0
             env.unwrapped.reset(env_ids=ids)
 
+    step_dt = float(env.unwrapped.step_dt)
     env.close()
 
     n = len(rows)
@@ -124,6 +154,47 @@ def main() -> None:
     ):
         c = sum(1 for d in deg if lo <= d < hi)
         print(f"    {label:>16} [{lo:>3}-{hi:>3}): {c:5d} ({100 * c / n:5.1f}%)")
+
+    # Phase telemetry (measurement only): wind-up depth (countermovement),
+    # peak forward pitch rate, and steps until the roll got over the head.
+    min_deg = [r[5] for r in rows]
+    peak_w = [r[6] for r in rows]
+    gates = [r[7] for r in rows]
+    wound = sum(1 for d in min_deg if d < -5.0)
+    gated = [g for g in gates if g >= 0]
+    print("  countermovement (min accum):")
+    print(f"    mean={sum(min_deg) / n:.0f} deg  min={min(min_deg):.0f} deg  "
+          f"wound_back(<-5deg)={wound}/{n} ({100 * wound / n:5.1f}%)")
+    print("  peak forward pitch rate:")
+    print(f"    mean={sum(peak_w) / n:.2f} rad/s  max={max(peak_w):.2f} rad/s")
+    if gated:
+        mean_steps = sum(gated) / len(gated)
+        print("  time to over-the-head (260 deg):")
+        print(f"    mean={mean_steps:.0f} steps ({mean_steps * step_dt:.2f} s)  "
+              f"min={min(gated)}  max={max(gated)}  reached={len(gated)}/{n}")
+    else:
+        print("  time to over-the-head (260 deg): none reached")
+
+    # Diagnostic scalars (measurement only; mirrors Episode_Metrics/diag/*).
+    oah = [r[8] for r in rows]
+    dec = [r[9] for r in rows]
+    valid_oah = [v for v in oah if v >= 0.0]
+    nonzero_dec = [v for v in dec if abs(v) > 0.0]
+    print("  diag/omega_at_head_contact:")
+    if valid_oah:
+        print(f"    mean={sum(valid_oah) / len(valid_oah):.2f} rad/s  "
+              f"latched={len(valid_oah)}/{n}")
+    else:
+        print("    none latched")
+    print("  diag/omega_decay_60_90:")
+    print(f"    mean={sum(dec) / n:.3f} rad/s/step  nonzero={len(nonzero_dec)}/{n}")
+    for gi, name in enumerate(("ankle", "knee", "hip", "neck")):
+        vals = [r[10 + gi] for r in rows]
+        print(f"  diag/dof_limit_hits_{name}: mean={sum(vals) / n:.1f}  max={max(vals)}")
+    stalls = sum(r[14] for r in rows)
+    print(f"  diag/stall_rate: {stalls}/{n} ({100 * stalls / n:5.1f}%)")
+    sat = [r[15] for r in rows]
+    print(f"  diag/action_saturation: mean={sum(sat) / n:.3f}  max={max(sat):.3f}")
 
 
 if __name__ == "__main__":

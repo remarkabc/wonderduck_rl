@@ -7179,6 +7179,10 @@ _ROULADE_FWD_SIGN = 1.0
 _ROULADE_SUPPORT_SENSOR = "robot_ground_contact"
 _ROULADE_HEAD_SENSOR = "head_ground_contact"
 
+# Landing-gate threshold for the time-to-over-the-head metric (matches
+# LANDING_GATE_LO in the env cfg). Measurement only — no reward effect.
+_ROULADE_GATE_LO = math.radians(260.0)
+
 # Head-latch window: head-ground contact while accum is inside this window
 # marks the episode as a genuine over-the-head roll. In a real roulade the
 # head plants at ~60–120° of body rotation; the window is generous around it.
@@ -7237,11 +7241,26 @@ def _sensor_any_contact(env: ManagerBasedRlEnv, name: str) -> torch.Tensor | Non
 
 def _roulade_state(env: ManagerBasedRlEnv) -> tuple:
     if not hasattr(env, "_roulade_accum"):
-        z = torch.zeros(env.num_envs, device=env.device)
+        zn = env.num_envs
+        z = torch.zeros(zn, device=env.device)
         env._roulade_accum = z.clone()
         env._roulade_max = z.clone()
         env._roulade_paid = z.clone()
-        env._roulade_head_latch = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._roulade_head_latch = torch.zeros(zn, dtype=torch.bool, device=env.device)
+        # Measurement-only state (no reward effect).
+        env._roulade_min_accum = z.clone()
+        env._roulade_peak_omega = z.clone()
+        env._roulade_gate_step = torch.full((zn,), -1, dtype=torch.long, device=env.device)
+        # Diagnostic state (measurement only; read by cfg.metrics terms).
+        env._roulade_is_mid = torch.zeros(zn, dtype=torch.bool, device=env.device)
+        env._roulade_omega_at_head = torch.full((zn,), -1.0, device=env.device)
+        env._roulade_peak_abs_omega = z.clone()
+        env._roulade_omega_60 = torch.full((zn,), -1.0, device=env.device)
+        env._roulade_step_60 = torch.full((zn,), -1, dtype=torch.long, device=env.device)
+        env._roulade_omega_decay = z.clone()
+        env._roulade_crossed_60 = torch.zeros(zn, dtype=torch.bool, device=env.device)
+        env._roulade_crossed_90 = torch.zeros(zn, dtype=torch.bool, device=env.device)
+        env._roulade_dof_hits = torch.zeros((zn, 4), dtype=torch.long, device=env.device)
         env._roulade_last_update_step = -1
     return env._roulade_accum, env._roulade_max, env._roulade_paid
 
@@ -7260,12 +7279,20 @@ def _update_roulade_accum(env: ManagerBasedRlEnv, asset: Entity) -> None:
     Also latches env._roulade_head_latch when the head touches the ground
     while accum is inside the first-quadrant window — the landing annuity
     requires this, making "over the head" a hard requirement of the task.
+
+    Also maintains measurement/diagnostic state (no reward effect): min
+    accumulator (countermovement depth), peak |ω|, peak forward ω, gate step,
+    ω at the head latch, the 60°→90° ω decay, per-group joint-limit hit counts,
+    and step-level telemetry (incl. standing/midroll splits).
     """
     _roulade_state(env)
     step = int(env.common_step_counter)
     if step != env._roulade_last_update_step:
-        omega_fwd = _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1]
-        delta = torch.nan_to_num(omega_fwd, nan=0.0) * env.step_dt
+        omega_fwd = torch.nan_to_num(
+            _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+        )
+        accum_prev = env._roulade_accum
+        delta = omega_fwd * env.step_dt
         supported = _sensor_any_contact(env, _ROULADE_SUPPORT_SENSOR)
         if supported is not None:
             delta = delta * supported.float()
@@ -7273,18 +7300,106 @@ def _update_roulade_accum(env: ManagerBasedRlEnv, asset: Entity) -> None:
         y_z = torch.nan_to_num(_lateral_axis_z(asset.data.root_link_quat_w), nan=1.0).abs()
         t = torch.clamp((_FLAT_ZERO - y_z) / (_FLAT_ZERO - _FLAT_FULL), 0.0, 1.0)
         delta = delta * (t * t * (3.0 - 2.0 * t))
-        env._roulade_accum = env._roulade_accum + delta
+        env._roulade_accum = accum_prev + delta
         env._roulade_max = torch.maximum(env._roulade_max, env._roulade_accum)
+
+        # --- Measurement-only state (no reward effect) --------------------
+        env._roulade_min_accum = torch.minimum(env._roulade_min_accum, env._roulade_accum)
+        env._roulade_peak_omega = torch.maximum(env._roulade_peak_omega, omega_fwd.clamp(min=0.0))
+        env._roulade_peak_abs_omega = torch.maximum(env._roulade_peak_abs_omega, omega_fwd.abs())
+        newly_gated = (env._roulade_max >= _ROULADE_GATE_LO) & (env._roulade_gate_step < 0)
+        env._roulade_gate_step = torch.where(
+            newly_gated,
+            env.episode_length_buf.to(env._roulade_gate_step.dtype),
+            env._roulade_gate_step,
+        )
+        # ω at the 60° and 90° upward crossings -> 60°→90° decay rate.
+        lo60, lo90 = math.radians(60.0), math.radians(90.0)
+        cross60 = (accum_prev < lo60) & (env._roulade_accum >= lo60) & ~env._roulade_crossed_60
+        cross90 = (accum_prev < lo90) & (env._roulade_accum >= lo90) & ~env._roulade_crossed_90
+        if bool(cross60.any()):
+            env._roulade_omega_60 = torch.where(cross60, omega_fwd, env._roulade_omega_60)
+            env._roulade_step_60 = torch.where(
+                cross60,
+                env.episode_length_buf.to(env._roulade_step_60.dtype),
+                env._roulade_step_60,
+            )
+            env._roulade_crossed_60 = env._roulade_crossed_60 | cross60
+        if bool(cross90.any()):
+            dstep = (env.episode_length_buf - env._roulade_step_60).clamp(min=1).float()
+            decay = (omega_fwd - env._roulade_omega_60) / dstep
+            env._roulade_omega_decay = torch.where(
+                cross90 & env._roulade_crossed_60, decay, env._roulade_omega_decay
+            )
+            env._roulade_crossed_90 = env._roulade_crossed_90 | cross90
 
         head_contact = _sensor_any_contact(env, _ROULADE_HEAD_SENSOR)
         if head_contact is not None:
             in_window = (env._roulade_accum > _HEAD_LATCH_LO) & (
                 env._roulade_accum < _HEAD_LATCH_HI
             )
+            latch_prev = env._roulade_head_latch
             # Run-5: contact must be with the FLAT TOP of the head (top axis
             # pointing at the floor) — face/side shell contacts don't latch.
-            env._roulade_head_latch = env._roulade_head_latch | (
+            env._roulade_head_latch = latch_prev | (
                 head_contact & in_window & _head_top_down(env, asset)
+            )
+            newly_latched = env._roulade_head_latch & ~latch_prev
+            if bool(newly_latched.any()):
+                env._roulade_omega_at_head = torch.where(
+                    newly_latched, omega_fwd, env._roulade_omega_at_head
+                )
+
+        # Per-group joint-limit hit counts (ankle/knee/hip/neck; wonderduck).
+        groups = getattr(env, "_roulade_dof_groups", None)
+        if groups is not None:
+            servo_ids = torch.tensor(
+                _servo_joint_ids(env, asset), device=env.device, dtype=torch.long
+            )
+            q = asset.data.joint_pos[:, servo_ids]
+            lim = asset.data.joint_pos_limits[:, servo_ids]
+            eps = 0.02
+            at_limit = (q <= lim[..., 0] + eps) | (q >= lim[..., 1] - eps)
+            for gi, gidx in enumerate(groups.values()):
+                hits = at_limit[:, list(gidx)].sum(dim=1).to(env._roulade_dof_hits.dtype)
+                env._roulade_dof_hits[:, gi] += hits
+
+        # Roulade phase telemetry (measurement only — no reward effect).
+        extras = getattr(env, "extras", None)
+        log = extras.get("log") if isinstance(extras, dict) else None
+        if log is not None:
+            gated = env._roulade_gate_step >= 0
+            is_mid = env._roulade_is_mid
+            stand = ~is_mid
+            max_deg = torch.rad2deg(env._roulade_max)
+            min_deg = torch.rad2deg(env._roulade_min_accum)
+            log["Metrics/roulade_accum_deg"] = torch.rad2deg(env._roulade_accum).mean()
+            log["Metrics/roulade_max_deg"] = max_deg.mean()
+            log["Metrics/roulade_min_accum_deg"] = min_deg.mean()
+            log["Metrics/roulade_omega_fwd"] = omega_fwd.mean()
+            log["Metrics/roulade_peak_omega"] = env._roulade_peak_omega.mean()
+            log["Metrics/roulade_peak_abs_omega"] = env._roulade_peak_abs_omega.mean()
+            log["Metrics/roulade_gated_fraction"] = gated.float().mean()
+            log["Metrics/roulade_gate_step"] = (
+                env._roulade_gate_step[gated].float().mean() if bool(gated.any()) else -1.0
+            )
+            log["Metrics/roulade_max_deg_standing"] = (
+                max_deg[stand].mean() if bool(stand.any()) else 0.0
+            )
+            log["Metrics/roulade_max_deg_midroll"] = (
+                max_deg[is_mid].mean() if bool(is_mid.any()) else 0.0
+            )
+            log["Metrics/roulade_min_accum_deg_standing"] = (
+                min_deg[stand].mean() if bool(stand.any()) else 0.0
+            )
+            log["Metrics/roulade_min_accum_deg_midroll"] = (
+                min_deg[is_mid].mean() if bool(is_mid.any()) else 0.0
+            )
+            log["Metrics/roulade_peak_omega_standing"] = (
+                env._roulade_peak_omega[stand].mean() if bool(stand.any()) else 0.0
+            )
+            log["Metrics/roulade_peak_omega_midroll"] = (
+                env._roulade_peak_omega[is_mid].mean() if bool(is_mid.any()) else 0.0
             )
         env._roulade_last_update_step = step
 
@@ -7457,6 +7572,20 @@ def reset_roulade_state(
     # never had the chance to earn would keep their landing gate shut forever).
     # Standing spawns must earn it by actually rolling over the head.
     env._roulade_head_latch[env_ids] = is_mid
+    # Measurement state resets with the episode.
+    env._roulade_min_accum[env_ids] = spawn_angle
+    env._roulade_peak_omega[env_ids] = 0.0
+    env._roulade_gate_step[env_ids] = -1
+    # Diagnostic state (measurement only).
+    env._roulade_is_mid[env_ids] = is_mid
+    env._roulade_omega_at_head[env_ids] = -1.0
+    env._roulade_peak_abs_omega[env_ids] = 0.0
+    env._roulade_omega_60[env_ids] = -1.0
+    env._roulade_step_60[env_ids] = -1
+    env._roulade_omega_decay[env_ids] = 0.0
+    env._roulade_crossed_60[env_ids] = False
+    env._roulade_crossed_90[env_ids] = False
+    env._roulade_dof_hits[env_ids] = 0
 
 
 def roulade_progress(
@@ -7764,3 +7893,95 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+# ── Roulade diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*) ─────────
+# Measurement-only. Each returns a per-env (B,) tensor; MetricsManager
+# aggregates across the episode (reduce="mean" or "last"). None of these
+# affect the reward or the policy.
+
+
+def roulade_diag_omega_at_head(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """ω_fwd at the first head-latch step (sentinel -1 if never latched)."""
+    _roulade_state(env)
+    return env._roulade_omega_at_head
+
+
+def roulade_diag_omega_peak(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Peak |ω_fwd| over the episode."""
+    _roulade_state(env)
+    return env._roulade_peak_abs_omega
+
+
+def roulade_diag_omega_decay_60_90(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """(ω90 - ω60) / Δsteps; 0 until the 60°->90° crossings have both happened."""
+    _roulade_state(env)
+    return env._roulade_omega_decay
+
+
+def roulade_diag_action_saturation(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Fraction of servo joints whose commanded target is outside joint limits.
+
+    ``clip_actions`` is None for this task and the action term has no clip, so
+    the meaningful saturation is physical: the raw policy output (scale 1,
+    centered on HOME) requests a target beyond the joint range. Compares
+    ``default_joint_pos + action`` with ``joint_pos_limits``.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    ids = _servo_joint_ids(env, asset)
+    q_home = asset.data.default_joint_pos[:, ids]
+    lim = asset.data.joint_pos_limits[:, ids]
+    target = q_home + env.action_manager.action
+    out = (target < lim[..., 0]) | (target > lim[..., 1])
+    return out.float().mean(dim=-1)
+
+
+def roulade_diag_dof_limit_hits(env: ManagerBasedRlEnv, group_index: int = 0) -> torch.Tensor:
+    """Cumulative per-episode count of joints in ``group_index`` hitting a limit."""
+    _roulade_state(env)
+    return env._roulade_dof_hits[:, group_index].float()
+
+
+def roulade_diag_stall(
+    env: ManagerBasedRlEnv,
+    eps: float = 0.05,
+    lo_deg: float = 50.0,
+    hi_deg: float = 130.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """1 if the episode ended in the 50-130° head-down tripod with |ω| < eps."""
+    _roulade_state(env)
+    asset: Entity = env.scene[asset_cfg.name]
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    ).abs()
+    max_deg = torch.rad2deg(env._roulade_max)
+    stalled = (max_deg >= lo_deg) & (max_deg <= hi_deg) & (omega < eps)
+    return stalled.float()
+
+
+def roulade_diag_split_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Write standing/midroll split of the step reward into extras['log'].
+
+    MetricsManager cannot condition on spawn type, so the split is logged
+    directly as Metrics/mean_reward_standing and Metrics/mean_reward_midroll
+    (this metric's own Episode_Metrics entry is a zero placeholder).
+    """
+    _roulade_state(env)
+    extras = getattr(env, "extras", None)
+    log = extras.get("log") if isinstance(extras, dict) else None
+    if log is not None:
+        is_mid = env._roulade_is_mid
+        stand = ~is_mid
+        reward = getattr(env, "reward_buf", None)
+        if reward is not None:
+            log["Metrics/mean_reward_standing"] = (
+                reward[stand].mean() if bool(stand.any()) else 0.0
+            )
+            log["Metrics/mean_reward_midroll"] = (
+                reward[is_mid].mean() if bool(is_mid.any()) else 0.0
+            )
+    return torch.zeros(env.num_envs, device=env.device)
