@@ -12,6 +12,13 @@ Without zeroing the élan the eval would inject momentum and report a false posi
 
 Usage:
     uv run python scripts/eval_roulade_standing.py <checkpoint> [--num-envs 32] [--episodes 200]
+
+Diagnostic flag --force-head-level: once the roll completes (progress frontier
+>= --force-head-level-deg), override the neck_pitch/head_pitch ACTIONS to HOME
+(0 = level, per scripts/probe_head_pitch_authority.py). If "rolled AND stood up"
+still holds ~100%, the residual post-roll "head down" is an under-priced habit
+(raise roulade_head_pos_l2 weight). If it degrades, the forward neck is doing real
+CoM/balance work (stop fighting it with reward).
 """
 from __future__ import annotations
 
@@ -43,6 +50,19 @@ def main() -> None:
     parser.add_argument("checkpoint", help="path to model_N.pt")
     parser.add_argument("--num-envs", type=int, default=32)
     parser.add_argument("--episodes", type=int, default=200)
+    parser.add_argument(
+        "--force-head-level",
+        action="store_true",
+        help="Post-roll diagnostic: pin the neck_pitch/head_pitch actions to HOME "
+        "(0) once the roll frontier reaches --force-head-level-deg, so the policy "
+        "must stand with a level head. Tells habit vs balance.",
+    )
+    parser.add_argument(
+        "--force-head-level-deg",
+        type=float,
+        default=260.0,
+        help="Rotation frontier (deg) at which --force-head-level switches on.",
+    )
     args = parser.parse_args()
 
     configure_torch_backends()
@@ -82,6 +102,13 @@ def main() -> None:
     )
     _name_to_id = {n: int(i) for i, n in zip(_neck_ids, _neck_found)}
     neck_idx = [_name_to_id[n] for n in _neck_names]
+    # Action columns follow the servo-joint order (wonderduck: 14 hinges, no
+    # passive joints), so these joint ids are also the action indices to override.
+    neck_pitch_act_idx = _name_to_id["neck_pitch"]
+    head_pitch_act_idx = _name_to_id["head_pitch"]
+    force_frontier = math.radians(args.force_head_level_deg)
+    forced_env_steps = 0
+    total_env_steps = 0
 
     ep_completed = torch.zeros(args.num_envs, dtype=torch.bool, device=device)
     sat_acc = torch.zeros(args.num_envs, device=device)
@@ -104,6 +131,16 @@ def main() -> None:
         obs = env.get_observations()
         with torch.no_grad():
             actions = policy(obs)
+        if args.force_head_level:
+            # Diagnostic override: once the roll is done, force the pitch joints
+            # to HOME (action 0 = delta 0 from default = level head).
+            forced = env.unwrapped._roulade_max >= force_frontier
+            if bool(forced.any()):
+                actions = actions.clone()
+                actions[forced, neck_pitch_act_idx] = 0.0
+                actions[forced, head_pitch_act_idx] = 0.0
+            forced_env_steps += int(forced.sum())
+        total_env_steps += args.num_envs
         _obs, _rew, dones, _extras = env.step(actions)
 
         # head_roll flail readout: is head_roll commanded to its stop (policy) or
@@ -230,6 +267,12 @@ def main() -> None:
     print(f"  head latch fired:       {latched:5d}/{n} ({100 * latched / n:5.1f}%)")
     print(f"  rolled over the head:   {rolled:5d}/{n} ({100 * rolled / n:5.1f}%)")
     print(f"  rolled AND stood up:    {stood:5d}/{n} ({100 * stood / n:5.1f}%)")
+    if args.force_head_level:
+        frac = forced_env_steps / max(total_env_steps, 1)
+        print(
+            f"  [FORCED HEAD LEVEL: frontier>={args.force_head_level_deg:.0f} deg, "
+            f"active {100 * frac:.1f}% of env-steps]"
+        )
     print(f"  final rotation (deg):   mean={sum(deg) / n:.0f}  max={max(deg):.0f}")
     print("  distribution:")
     for lo, hi, label in (
