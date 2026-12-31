@@ -7834,7 +7834,7 @@ def roulade_stand_tax(
 
 def roulade_head_action_l2(
     env: ManagerBasedRlEnv,
-    margin: float = 0.1,
+    deadband: float = 0.1,
     gate_lo: float = math.radians(260.0),
     gate_hi: float = math.radians(330.0),
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -7842,27 +7842,41 @@ def roulade_head_action_l2(
     """Post-roll penalty on the neck/head ACTION magnitude (offsets from HOME).
 
     The head-roll/head-yaw/chin-tuck flail is COMMANDED: the policy requests
-    huge joint_pos offsets (tens of rad) that the joint limits clamp at the
-    stop, so a POSITION penalty (neck_joint_pos_l2) saturates and cannot price
-    the command (established by eval of model_8750/9500). This prices the
-    COMMAND directly — sum(relu(|action[5:9]| − margin)²) — over the 4 neck
-    joints (neck_pitch, head_pitch, head_yaw, head_roll). Gated to the POST-ROLL
-    phase (require_head=True) so the head whip stays free during the flip (it is
-    the roll's motor) and is taxed only once the roll completes, driving the
-    head back to FRONT (head_yaw≈0) and LEVEL (head_roll/neck_pitch/head_pitch≈0).
+    huge joint_pos offsets that the joint limits clamp at the stop, so a POSITION
+    penalty (neck_joint_pos_l2) saturates and cannot price the command
+    (established by eval of model_8750/9500). This prices the COMMAND directly,
+    over the 4 neck joints (neck_pitch, head_pitch, head_yaw, head_roll). Gated
+    to the POST-ROLL phase (require_head=True) so the head whip stays free during
+    the flip (it is the roll's motor) and is taxed only once the roll completes,
+    driving the head back to FRONT (head_yaw~0) and LEVEL (all ~0).
 
-    Positive quantity; use a NEGATIVE weight. ``margin`` (rad) leaves small
-    head adjustments free. Gate matches the landing terms: a stalled standing
-    spawn never opens it, so it is not double-punished.
+    LIMIT-NORMALIZED + LINEAR (v2). Why not a raw quadratic on |action|: the
+    neck joints have 5x-different ranges (head_roll ±0.31 rad, head_yaw ±1.4),
+    so one fixed margin/weight either ignores head_roll (tiny range) or lets the
+    wide-range joints (head_yaw/head_pitch) hide. eval of model_10000 showed
+    head_roll recentered but head_yaw left at -45deg and head_pitch +24deg. Fix:
+    normalise each joint's action by its own half-range (1.0 = fully pegged) and
+    use a linear relu so the gradient is CONSTANT down to neutral (a quadratic
+    dies as the error shrinks, so the last few degrees never get corrected).
+
+        norm_j = |action_j| / half_range_j
+        penalty = sum_j relu(norm_j - deadband)   # deadband = fraction of range
+
+    Positive quantity; use a NEGATIVE weight. ``deadband`` leaves a fraction of
+    each joint's range free (0.1 = 10%). Gate matches the landing terms: a
+    stalled standing spawn never opens it, so it is not double-punished.
     """
     asset: Entity = env.scene[asset_cfg.name]
     _update_roulade_accum(env, asset)
     actions = env.action_manager.action
     if actions.shape[1] < 9:
         return torch.zeros(env.num_envs, device=env.device)
-    neck = actions[:, 5:9]  # neck_pitch, head_pitch, head_yaw, head_roll
-    excess = torch.clamp(neck.abs() - margin, min=0.0)
-    cost = torch.square(excess).sum(dim=-1)
+    ids = _servo_joint_ids(env, asset)
+    lim = asset.data.joint_pos_limits[:, ids]  # (N, n_servo, 2)
+    half = (lim[:, 5:9, 1] - lim[:, 5:9, 0]) / 2.0  # neck half-ranges (N, 4)
+    norm = actions[:, 5:9].abs() / half.clamp(min=1e-3)
+    excess = torch.clamp(norm - deadband, min=0.0)
+    cost = excess.sum(dim=-1)
     gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
     return cost * gate
 

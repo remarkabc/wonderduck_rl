@@ -311,12 +311,15 @@ def make_roulade_config(*, play=False):
     #     (head_yaw~0) and LEVEL (head_roll/neck_pitch/head_pitch~0) instead of
     #     parking yawed-right / chin-down behind a clamped, unpriced command.
     #     Gated on roll completion (require_head=True) so the head whip — the
-    #     roll's actual motor — stays free during the flip. Positive quantity;
-    #     negative weight. margin leaves small head adjustments free.
+    #     roll's actual motor — stays free during the flip. v2: LIMIT-NORMALIZED
+    #     + LINEAR per neck joint (norm = |action|/half_range, penalty =
+    #     sum relu(norm - deadband)), so head_roll (±0.30 rad) and head_yaw
+    #     (±2.09 rad) are priced fairly and the gradient stays constant down to
+    #     neutral. Positive quantity; negative weight. deadband = free fraction.
     cfg.rewards["roulade_head_action_l2"] = RewardTermCfg(
         func=microduck_mdp.roulade_head_action_l2,
-        weight=-0.05,
-        params={"margin": 0.1},
+        weight=-0.15,
+        params={"deadband": 0.1},
     )
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
