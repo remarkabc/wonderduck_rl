@@ -297,15 +297,27 @@ def make_roulade_config(*, play=False):
         func=microduck_mdp.neck_action_rate_l2,
         weight=-0.1,
     )
-    cfg.rewards["roulade_overspeed"].weight = -0.3
-    cfg.rewards["roulade_overspeed"].params["omega_max"] = 6.0
+    cfg.rewards["roulade_overspeed"].weight = -0.5
+    cfg.rewards["roulade_overspeed"].params["omega_max"] = 5.0
 
     # 9e. REMOVED neck_joint_pos_l2 (head_yaw|head_roll). Eval showed head_roll is
     #     a STATIC +17deg stop brace the policy holds by commanding a huge action
     #     (+7 -> +26 rad): the position is clamped at its limit, so a position
     #     penalty is a small constant (~-0.03/step) that cannot price the command
-    #     and only drifted it further. If hardware objects to the head-roll stall,
-    #     the correct lever is a head_roll ACTION-magnitude penalty, not this.
+    #     and only drifted it further.
+    #
+    # 9f. Post-roll HEAD RECENTER: price the neck/head ACTION magnitude (offsets
+    #     from HOME) once the roll is complete, so the head returns to FRONT
+    #     (head_yaw~0) and LEVEL (head_roll/neck_pitch/head_pitch~0) instead of
+    #     parking yawed-right / chin-down behind a clamped, unpriced command.
+    #     Gated on roll completion (require_head=True) so the head whip — the
+    #     roll's actual motor — stays free during the flip. Positive quantity;
+    #     negative weight. margin leaves small head adjustments free.
+    cfg.rewards["roulade_head_action_l2"] = RewardTermCfg(
+        func=microduck_mdp.roulade_head_action_l2,
+        weight=-0.05,
+        params={"margin": 0.1},
+    )
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group

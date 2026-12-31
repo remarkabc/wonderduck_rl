@@ -75,6 +75,14 @@ def main() -> None:
     _hr_ids, _ = enum.scene["robot"].find_joints(r"^head_roll$")
     hr_idx = int(_hr_ids[0])
 
+    # Neck/head joint indices for the post-roll pose readout (front/level check).
+    _neck_names = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
+    _neck_ids, _neck_found = enum.scene["robot"].find_joints(
+        r"^(neck_pitch|head_pitch|head_yaw|head_roll)$"
+    )
+    _name_to_id = {n: int(i) for i, n in zip(_neck_ids, _neck_found)}
+    neck_idx = [_name_to_id[n] for n in _neck_names]
+
     ep_completed = torch.zeros(args.num_envs, dtype=torch.bool, device=device)
     sat_acc = torch.zeros(args.num_envs, device=device)
     sat_cnt = torch.zeros(args.num_envs, device=device)
@@ -140,6 +148,7 @@ def main() -> None:
         if dones.any():
             ids = dones.nonzero(as_tuple=False).squeeze(-1)
             asset = env.unwrapped.scene["robot"]
+            neck_final = asset.data.joint_pos[:, neck_idx]  # (N, 4) neck/head pose
             q = asset.data.root_link_quat_w
             upright = 1.0 - 2.0 * (q[:, 1] ** 2 + q[:, 2] ** 2)
             z = (
@@ -189,6 +198,7 @@ def main() -> None:
                         math.degrees(float(hr_tgt_absmax[i])),
                         math.degrees(float(hr_pos_acc[i] / max(float(hr_cnt[i]), 1.0))),
                         math.degrees(float(hr_pos_absmax[i])),
+                        *[math.degrees(float(neck_final[i, k])) for k in range(4)],
                     )
                 )
             ep_completed[ids] = False
@@ -278,6 +288,19 @@ def main() -> None:
     print(f"    action offset:   mean={sum(hra) / n:+.3f} rad  max|.|={max(hra_abs):.3f} rad")
     print(f"    commanded target: max|.|={max(hrt):.1f} deg")
     print(f"    actual position:  mean={sum(hrp) / n:+.1f} deg  max|.|={max(hrp_abs):.1f} deg")
+    # Post-roll head pose (final step, completed episodes) — verifies the head
+    # returns to FRONT (head_yaw~0) and LEVEL after the roll.
+    comp = [r for r in rows if r[2]]
+    if comp:
+        nc = len(comp)
+        labels = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
+        print(f"  post-roll head pose (final step, deg; completed n={nc}):")
+        for k, name in enumerate(labels):
+            vals = [r[27 + k] for r in comp]
+            print(
+                f"    {name:<11s} mean={sum(vals) / nc:+6.1f}  "
+                f"max|.|={max(abs(v) for v in vals):5.1f}"
+            )
     stalls = sum(r[14] for r in rows)
     print(f"  diag/stall_rate: {stalls}/{n} ({100 * stalls / n:5.1f}%)")
     sat = [r[15] for r in rows]

@@ -7832,6 +7832,41 @@ def roulade_stand_tax(
     return -shortfall * _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
 
 
+def roulade_head_action_l2(
+    env: ManagerBasedRlEnv,
+    margin: float = 0.1,
+    gate_lo: float = math.radians(260.0),
+    gate_hi: float = math.radians(330.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Post-roll penalty on the neck/head ACTION magnitude (offsets from HOME).
+
+    The head-roll/head-yaw/chin-tuck flail is COMMANDED: the policy requests
+    huge joint_pos offsets (tens of rad) that the joint limits clamp at the
+    stop, so a POSITION penalty (neck_joint_pos_l2) saturates and cannot price
+    the command (established by eval of model_8750/9500). This prices the
+    COMMAND directly — sum(relu(|action[5:9]| − margin)²) — over the 4 neck
+    joints (neck_pitch, head_pitch, head_yaw, head_roll). Gated to the POST-ROLL
+    phase (require_head=True) so the head whip stays free during the flip (it is
+    the roll's motor) and is taxed only once the roll completes, driving the
+    head back to FRONT (head_yaw≈0) and LEVEL (head_roll/neck_pitch/head_pitch≈0).
+
+    Positive quantity; use a NEGATIVE weight. ``margin`` (rad) leaves small
+    head adjustments free. Gate matches the landing terms: a stalled standing
+    spawn never opens it, so it is not double-punished.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    actions = env.action_manager.action
+    if actions.shape[1] < 9:
+        return torch.zeros(env.num_envs, device=env.device)
+    neck = actions[:, 5:9]  # neck_pitch, head_pitch, head_yaw, head_roll
+    excess = torch.clamp(neck.abs() - margin, min=0.0)
+    cost = torch.square(excess).sum(dim=-1)
+    gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+    return cost * gate
+
+
 def roulade_rise_velocity(
     env: ManagerBasedRlEnv,
     max_height: float = 0.125,
