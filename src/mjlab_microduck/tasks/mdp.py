@@ -7260,7 +7260,10 @@ def _roulade_state(env: ManagerBasedRlEnv) -> tuple:
         env._roulade_omega_decay = z.clone()
         env._roulade_crossed_60 = torch.zeros(zn, dtype=torch.bool, device=env.device)
         env._roulade_crossed_90 = torch.zeros(zn, dtype=torch.bool, device=env.device)
-        env._roulade_dof_hits = torch.zeros((zn, 4), dtype=torch.long, device=env.device)
+        # Width follows the startup-set diag groups when present (the wonderduck
+        # cfg splits neck into per-joint groups -> 8), else the 4 default groups.
+        _n_dof_groups = len(getattr(env, "_roulade_dof_groups", ()) or ()) or 4
+        env._roulade_dof_hits = torch.zeros((zn, _n_dof_groups), dtype=torch.long, device=env.device)
         env._roulade_last_update_step = -1
     return env._roulade_accum, env._roulade_max, env._roulade_paid
 
@@ -7525,6 +7528,20 @@ def reset_roulade_state(
         cols = torch.tensor([7 + j for j in servo_ids], device=env.device, dtype=torch.long)
         noise = torch.randn(len(mid_env_ids), len(cols), device=env.device) * joint_noise_std
         env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)] += noise
+    if len(mid_env_ids) > 0:
+        # Keep the spawn qpos inside the mechanical range: the tuck (knee ±1.25)
+        # plus noise (std 0.08) can exceed the hard stops (wonderduck knee
+        # ±1.2915), injecting limit impulses at birth and inflating the
+        # dof_limit_hits diagnostics.
+        joint_ids = torch.as_tensor(servo_ids, device=env.device, dtype=torch.long)
+        cols = 7 + joint_ids
+        sub = env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)]
+        lim = asset.data.joint_pos_limits[
+            mid_env_ids.unsqueeze(1), joint_ids.unsqueeze(0)
+        ]
+        env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)] = torch.clamp(
+            sub, min=lim[..., 0], max=lim[..., 1]
+        )
 
     # Mid-roll forward angular momentum: rotation about body +y. MuJoCo free
     # joint qvel[3:6] is the angular velocity in the BODY frame, so [0, ω, 0]
@@ -7985,3 +8002,131 @@ def roulade_diag_split_reward(env: ManagerBasedRlEnv) -> torch.Tensor:
                 reward[is_mid].mean() if bool(is_mid.any()) else 0.0
             )
     return torch.zeros(env.num_envs, device=env.device)
+
+
+# ── Sim2real run-2 shaping: pitch-rate tracking (A) + countermovement (B) ─────
+
+
+def roulade_pitch_track(
+    env: ManagerBasedRlEnv,
+    target_omega: float = 4.5,
+    tol: float = 1.5,
+    window_lo: float = math.radians(10.0),
+    window_hi: float = math.radians(300.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Positive forward-pitch-rate tracking during the roll window.
+
+    Below ``target_omega`` the reward is a LINEAR ramp (``clamp(ω/target, 0, 1)``)
+    so the gradient never vanishes at the stall: a Gaussian around the target has
+    value e^-9 ≈ 1e-4 and slope ≈ 5e-4 at ω=0, where the push is needed most.
+    Above the target a Gaussian ``exp(-((ω-target)/tol)^2)`` still decays, keeping
+    the anti-whip incentive for 10+ rad/s. Gated to accum in (window_lo,
+    window_hi) so it never fights the countermovement (negative ω) or the start.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    in_window = ((accum > window_lo) & (accum < window_hi)).float()
+    below = torch.clamp(omega / target_omega, 0.0, 1.0)
+    above = torch.exp(-((omega - target_omega) / tol) ** 2)
+    track = torch.where(omega <= target_omega, below, above)
+    return in_window * track
+
+
+def roulade_countermovement(
+    env: ManagerBasedRlEnv,
+    max_omega: float = 2.0,
+    frontier_lo: float = math.radians(20.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward the backward pre-load (countermovement) before the forward roll.
+
+    Pays clamp(-omega_fwd, 0, max_omega) / max_omega while the progress frontier
+    is still below ``frontier_lo`` (no forward roll yet), so it cannot be farmed
+    after the roll starts. The wind-up is free in the accumulator (min tracks it)
+    — this is the positive gradient that makes the policy use it.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    _, max_accum, _ = _roulade_state(env)
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    back = torch.clamp(-omega, min=0.0) / max_omega
+    pre = (max_accum < frontier_lo).float()
+    return torch.clamp(back, max=1.0) * pre
+
+
+def roulade_stall_tax(
+    env: ManagerBasedRlEnv,
+    angle_lo: float = math.radians(50.0),
+    angle_hi: float = math.radians(140.0),
+    omega_zero: float = 0.5,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Positive cost (use a NEGATIVE weight) for camping head-down with ω≈0.
+
+    Anti-stall negative basin: in the 50-140° tripod the forward rate is ~0, so
+    ``roulade_head_pivot``/``roulade_feet_off`` (rate-gated) pay nothing and the
+    landing/stand terms (gated past 260°) are closed — the basin was free. This
+    term charges while the CURRENT angle is in the stall window AND ω is below
+    ``omega_zero``, giving a gradient to leave the tripod. Zero for a healthy
+    roll (ω > omega_zero) and zero outside the window, so the roll itself is
+    never taxed.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    in_window = ((accum > angle_lo) & (accum < angle_hi)).float()
+    slow = torch.clamp(1.0 - omega / omega_zero, 0.0, 1.0)
+    return in_window * slow
+
+
+def roulade_diag_pitch_track_error(
+    env: ManagerBasedRlEnv,
+    target_omega: float = 4.5,
+    window_lo: float = math.radians(10.0),
+    window_hi: float = math.radians(300.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """|omega_fwd - target| inside the forward-roll window (0 outside)."""
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    inw = (accum > window_lo) & (accum < window_hi)
+    err = (omega - target_omega).abs()
+    val = torch.where(inw, err, torch.zeros_like(err))
+    extras = getattr(env, "extras", None)
+    log = extras.get("log") if isinstance(extras, dict) else None
+    if log is not None:
+        log["Metrics/roulade_pitch_track_error"] = (
+            err[inw].mean() if bool(inw.any()) else 0.0
+        )
+    return val
+
+
+def roulade_diag_countermovement(
+    env: ManagerBasedRlEnv,
+    max_omega: float = 2.0,
+    frontier_lo: float = math.radians(20.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Per-env countermovement reward value; logs Metrics/roulade_countermovement."""
+    val = roulade_countermovement(
+        env, max_omega=max_omega, frontier_lo=frontier_lo, asset_cfg=asset_cfg
+    )
+    extras = getattr(env, "extras", None)
+    log = extras.get("log") if isinstance(extras, dict) else None
+    if log is not None:
+        log["Metrics/roulade_countermovement"] = val.mean()
+    return val

@@ -37,6 +37,7 @@ TASK_NAMES = {
     "velocity": "Velocity", "stand": "Stand", "velstand": "VelStand",
     "sitstand": "SitStand", "ground-pick": "GroundPick",
     "ball-kick-left": "Left BallKick", "ball-kick-right": "Right BallKick",
+    "roulade": "Roulade",
 }
 TASK_KEYS = {"sitstand": "y", "ground-pick": "g", "ball-kick-left": "k", "ball-kick-right": "l"}
 BALL_XML = Path(__file__).resolve().parents[1] / "robot/microduck/ball.xml"

@@ -16,6 +16,8 @@ import math
 from copy import deepcopy
 from dataclasses import replace
 
+import torch
+
 from mjlab.managers import CurriculumTermCfg, EventTermCfg, MetricsTermCfg, RewardTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg
 
@@ -57,6 +59,12 @@ def _set_roulade_diag_groups(env, env_ids, *, groups):
     """Startup event: servo-joint index groups for the per-group limit-hit metric."""
     del env_ids
     env._roulade_dof_groups = {name: tuple(ids) for name, ids in groups.items()}
+    # If the lazy roulade state already allocated its hit counter (default 4
+    # groups), resize it to match the configured group count.
+    if hasattr(env, "_roulade_dof_hits") and env._roulade_dof_hits.shape[1] != len(groups):
+        env._roulade_dof_hits = torch.zeros(
+            (env.num_envs, len(groups)), dtype=torch.long, device=env.device
+        )
 
 
 def make_roulade_config(*, play=False):
@@ -88,6 +96,30 @@ def make_roulade_config(*, play=False):
     cfg.scene.sensors = tuple(
         head_sensor if s.name == "head_ground_contact" else s for s in cfg.scene.sensors
     )
+
+    # 2b. Bug #3 fix WITHOUT changing the critic observation. feet_ground_contact
+    #     feeds the critic's privileged foot_air_time / foot_contact /
+    #     foot_contact_forces obs, whose shape is N_primary * num_slots: widening
+    #     it from 2 -> 4 geoms silently grew the critic obs 74 -> 84 and broke
+    #     --init-checkpoint resume. So keep feet_ground_contact plate-only and add
+    #     a SEPARATE all-foot sensor that ONLY roulade_feet_off reads: the reward
+    #     still needs the whole foot (plate + upper) to be airborne.
+    _wonderduck_foot_geoms = tuple(
+        name for side in ("left", "right") for name in foot_collision_geom_names(side)
+    )
+    feet_all_sensor = ContactSensorCfg(
+        name="feet_ground_contact_all",
+        primary=ContactMatch(
+            mode="geom",
+            pattern="^(" + "|".join(_wonderduck_foot_geoms) + ")$",
+            entity="robot",
+        ),
+        secondary=ContactMatch(mode="body", pattern="terrain"),
+        fields=("found",),
+        reduce="none",
+        num_slots=1,
+    )
+    cfg.scene.sensors = tuple(cfg.scene.sensors) + (feet_all_sensor,)
 
     # 3. Head geometry for the over-the-head latch (mdp._head_top_down).
     cfg.events["set_roulade_head"] = EventTermCfg(
@@ -137,6 +169,24 @@ def make_roulade_config(*, play=False):
     cfg.events["foot_friction"].params["asset_cfg"].geom_names = tuple(
         name for side in ("left", "right") for name in foot_collision_geom_names(side)
     )
+
+    # 5b. Sim2real observation-noise parity with the other Wonderduck tasks
+    #     (wonderduck_velocity_env_cfg / standup): microduck roulade's values
+    #     (±0.03 / ±0.01 / ±0.001) are far tighter than Wonderduck's standard
+    #     (±0.06 / ±0.03 / ±0.01, plus critic joint_pos ±0.01).
+    for _name, _amp in (
+        ("base_ang_vel", 0.06),
+        ("projected_gravity", 0.03),
+        ("joint_pos", 0.01),
+    ):
+        _term = cfg.observations["actor"].terms[_name]
+        _term.noise = replace(_term.noise, n_min=-_amp, n_max=_amp)
+    if "critic" in cfg.observations:
+        _cterms = cfg.observations["critic"].terms
+        if "joint_pos" in _cterms:
+            _cterms["joint_pos"].noise = replace(
+                _cterms["joint_pos"].noise, n_min=-0.01, n_max=0.01
+            )
 
     # 6. Wonderduck retune: microduck's action_rate ramp to -0.4 crushes the
     # roll on wonderduck (Episode_Reward/action_rate_l2 ~ -0.77 at weight -0.4,
@@ -193,13 +243,69 @@ def make_roulade_config(*, play=False):
         func=microduck_mdp.roulade_feet_off,
         weight=1.5,
         params={
-            "feet_sensor_name": "feet_ground_contact",
+            "feet_sensor_name": "feet_ground_contact_all",
             "head_sensor_name": "head_ground_contact",
             "angle_lo": math.radians(60.0),
             "angle_hi": math.radians(180.0),
             "rate_norm": 1.0,
         },
     )
+
+    # 9b. Sim2real run-2 shaping: (A) pitch-rate tracking, (B) countermovement.
+    # A) tame the 10 rad/s whip toward the natural tumble ~4.5 rad/s.
+    cfg.rewards["roulade_pitch_track"] = RewardTermCfg(
+        func=microduck_mdp.roulade_pitch_track,
+        weight=1.0,
+        params={
+            "target_omega": 4.5,
+            "tol": 1.5,
+            "window_lo": math.radians(10.0),
+            "window_hi": math.radians(300.0),
+        },
+    )
+    # B) reward the backward pre-load (eval showed 0/224 wound back).
+    cfg.rewards["roulade_countermovement"] = RewardTermCfg(
+        func=microduck_mdp.roulade_countermovement,
+        weight=0.5,
+        params={
+            "max_omega": 2.0,
+            "frontier_lo": math.radians(20.0),
+        },
+    )
+    # 9c. Anti-stall negative basin (design review): the 50-140° head-down tripod
+    #     with ω≈0 paid nothing (rate-gated shaping = 0, landing/stand gated past
+    #     260°, constant actions → 0 action-rate). Charge for camping there so the
+    #     basin is net-negative and the policy is pushed to leave it.
+    cfg.rewards["roulade_stall_tax"] = RewardTermCfg(
+        func=microduck_mdp.roulade_stall_tax,
+        weight=-0.5,
+        params={
+            "angle_lo": math.radians(50.0),
+            "angle_hi": math.radians(140.0),
+            "omega_zero": 0.5,
+        },
+    )
+
+    # 9d. Sim2real run-3 whip taming. Eval of the 100%-standing-rollover policy
+    #     (model_8000) shows the roll is HEAD-WHIP powered: peak ω 9.83 rad/s (vs
+    #     the ~4.5 natural tumble) and dof_limit_hits_neck ~251/ep — the head
+    #     flail is the roll's actual motor. That is the one remaining sim2real
+    #     risk, so: (1) damp the source with a neck action-rate penalty (position-
+    #     neutral: it does NOT fight the necessary chin-tuck), and (2) tighten
+    #     the direct whip tax (the old 7 rad/s threshold never bit the 9.8 whip).
+    cfg.rewards["neck_action_rate_l2"] = RewardTermCfg(
+        func=microduck_mdp.neck_action_rate_l2,
+        weight=-0.1,
+    )
+    cfg.rewards["roulade_overspeed"].weight = -0.3
+    cfg.rewards["roulade_overspeed"].params["omega_max"] = 6.0
+
+    # 9e. REMOVED neck_joint_pos_l2 (head_yaw|head_roll). Eval showed head_roll is
+    #     a STATIC +17deg stop brace the policy holds by commanding a huge action
+    #     (+7 -> +26 rad): the position is clamped at its limit, so a position
+    #     penalty is a small constant (~-0.03/step) that cannot price the command
+    #     and only drifted it further. If hardware objects to the head-roll stall,
+    #     the correct lever is a head_roll ACTION-magnitude penalty, not this.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
@@ -217,6 +323,11 @@ def make_roulade_config(*, play=False):
                 "knee": (3, 12),
                 "hip": (0, 1, 2, 9, 10, 11),
                 "neck": (5, 6, 7, 8),
+                # Per-joint neck split to identify the head-flail joint.
+                "neck_pitch": (5,),
+                "head_pitch": (6,),
+                "head_yaw": (7,),
+                "head_roll": (8,),
             }
         },
     )
@@ -249,11 +360,33 @@ def make_roulade_config(*, play=False):
             func=microduck_mdp.roulade_diag_dof_limit_hits,
             params={"group_index": 3}, reduce="last",
         ),
+        "diag/dof_limit_hits_neck_pitch": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 4}, reduce="last",
+        ),
+        "diag/dof_limit_hits_head_pitch": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 5}, reduce="last",
+        ),
+        "diag/dof_limit_hits_head_yaw": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 6}, reduce="last",
+        ),
+        "diag/dof_limit_hits_head_roll": dict(
+            func=microduck_mdp.roulade_diag_dof_limit_hits,
+            params={"group_index": 7}, reduce="last",
+        ),
         "diag/stall_rate": dict(
             func=microduck_mdp.roulade_diag_stall, reduce="last"
         ),
         "diag/split_reward": dict(
             func=microduck_mdp.roulade_diag_split_reward, reduce="last"
+        ),
+        "diag/pitch_track_error": dict(
+            func=microduck_mdp.roulade_diag_pitch_track_error, reduce="mean"
+        ),
+        "diag/countermovement": dict(
+            func=microduck_mdp.roulade_diag_countermovement, reduce="mean"
         ),
     }
     for _name, _kw in _diag_metrics.items():

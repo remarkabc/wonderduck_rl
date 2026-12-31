@@ -33,6 +33,9 @@ from mjlab_microduck.wonderduck.robot.wonderduck_constants import (
 
 GATE_LO = math.radians(260.0)
 STAND_Z = WONDERDUCK_HOME_BASE_HEIGHT
+TARGET_OMEGA = 4.5
+TRACK_WINDOW_LO = math.radians(10.0)
+TRACK_WINDOW_HI = math.radians(300.0)
 
 
 def main() -> None:
@@ -68,9 +71,23 @@ def main() -> None:
     runner.load(args.checkpoint, load_cfg={"actor": True}, strict=True, map_location=device)
     policy = runner.get_inference_policy(device=device)
 
+    # Head-roll joint index for the flail diagnostic (commanded vs actual).
+    _hr_ids, _ = enum.scene["robot"].find_joints(r"^head_roll$")
+    hr_idx = int(_hr_ids[0])
+
     ep_completed = torch.zeros(args.num_envs, dtype=torch.bool, device=device)
     sat_acc = torch.zeros(args.num_envs, device=device)
     sat_cnt = torch.zeros(args.num_envs, device=device)
+    pitch_err_acc = torch.zeros(args.num_envs, device=device)
+    pitch_err_cnt = torch.zeros(args.num_envs, device=device)
+    cm_acc = torch.zeros(args.num_envs, device=device)
+    cm_cnt = torch.zeros(args.num_envs, device=device)
+    hr_act_acc = torch.zeros(args.num_envs, device=device)
+    hr_act_absmax = torch.zeros(args.num_envs, device=device)
+    hr_tgt_absmax = torch.zeros(args.num_envs, device=device)
+    hr_pos_acc = torch.zeros(args.num_envs, device=device)
+    hr_pos_absmax = torch.zeros(args.num_envs, device=device)
+    hr_cnt = torch.zeros(args.num_envs, device=device)
     # deg, latch, done, upright, z, min_accum_deg, peak_omega, gate_step,
     # omega_at_head, omega_decay, dof_hits(ankle,knee,hip,neck), stall, action_sat
     rows: list[tuple] = []
@@ -81,10 +98,40 @@ def main() -> None:
             actions = policy(obs)
         _obs, _rew, dones, _extras = env.step(actions)
 
+        # head_roll flail readout: is head_roll commanded to its stop (policy) or
+        # pushed there by ground contact (structural)? Compare the commanded
+        # target (default + action, matching roulade_diag_action_saturation) with
+        # the actual joint position.
+        _hr_act = env.unwrapped.action_manager.action[:, hr_idx]
+        _hr_home = env.unwrapped.scene["robot"].data.default_joint_pos[:, hr_idx]
+        _hr_pos = env.unwrapped.scene["robot"].data.joint_pos[:, hr_idx]
+        hr_act_acc += _hr_act
+        hr_act_absmax = torch.maximum(hr_act_absmax, _hr_act.abs())
+        hr_tgt_absmax = torch.maximum(hr_tgt_absmax, (_hr_home + _hr_act).abs())
+        hr_pos_acc += _hr_pos
+        hr_pos_absmax = torch.maximum(hr_pos_absmax, _hr_pos.abs())
+        hr_cnt += 1
+
         # Accumulate action saturation over the episode (mean at episode end).
         sat = microduck_mdp.roulade_diag_action_saturation(env.unwrapped)
         sat_acc += sat
         sat_cnt += 1
+
+        # Pitch-track error in the forward-roll window + countermovement value.
+        accum_now, _, _ = microduck_mdp._roulade_state(env.unwrapped)
+        asset_now = env.unwrapped.scene["robot"]
+        omega_now = torch.nan_to_num(
+            microduck_mdp._ROULADE_FWD_SIGN * asset_now.data.root_link_ang_vel_b[:, 1],
+            nan=0.0,
+        )
+        inw = (accum_now > TRACK_WINDOW_LO) & (accum_now < TRACK_WINDOW_HI)
+        err = (omega_now - TARGET_OMEGA).abs()
+        if bool(inw.any()):
+            pitch_err_acc[inw] += err[inw]
+            pitch_err_cnt[inw] += 1
+        cm_val = microduck_mdp.roulade_countermovement(env.unwrapped)
+        cm_acc += cm_val
+        cm_cnt += 1
 
         _, max_accum, _ = microduck_mdp._roulade_state(env.unwrapped)
         latch = env.unwrapped._roulade_head_latch
@@ -107,6 +154,11 @@ def main() -> None:
             dof_hits = env.unwrapped._roulade_dof_hits
             stall = microduck_mdp.roulade_diag_stall(env.unwrapped)
             for i in ids.cpu().tolist():
+                extra_neck = (
+                    (int(dof_hits[i, 4]), int(dof_hits[i, 5]),
+                     int(dof_hits[i, 6]), int(dof_hits[i, 7]))
+                    if dof_hits.shape[1] >= 8 else (-1, -1, -1, -1)
+                )
                 rows.append(
                     (
                         math.degrees(float(max_accum[i])),
@@ -125,11 +177,33 @@ def main() -> None:
                         int(dof_hits[i, 3]),
                         int(stall[i]),
                         float(sat_acc[i] / max(float(sat_cnt[i]), 1.0)),
+                        (
+                            float(pitch_err_acc[i] / pitch_err_cnt[i])
+                            if pitch_err_cnt[i] > 0
+                            else -1.0
+                        ),
+                        float(cm_acc[i] / max(float(cm_cnt[i]), 1.0)),
+                    *extra_neck,
+                        float(hr_act_acc[i] / max(float(hr_cnt[i]), 1.0)),
+                        float(hr_act_absmax[i]),
+                        math.degrees(float(hr_tgt_absmax[i])),
+                        math.degrees(float(hr_pos_acc[i] / max(float(hr_cnt[i]), 1.0))),
+                        math.degrees(float(hr_pos_absmax[i])),
                     )
                 )
             ep_completed[ids] = False
             sat_acc[ids] = 0.0
             sat_cnt[ids] = 0.0
+            pitch_err_acc[ids] = 0.0
+            pitch_err_cnt[ids] = 0.0
+            cm_acc[ids] = 0.0
+            cm_cnt[ids] = 0.0
+            hr_act_acc[ids] = 0.0
+            hr_act_absmax[ids] = 0.0
+            hr_tgt_absmax[ids] = 0.0
+            hr_pos_acc[ids] = 0.0
+            hr_pos_absmax[ids] = 0.0
+            hr_cnt[ids] = 0.0
             env.unwrapped.reset(env_ids=ids)
 
     step_dt = float(env.unwrapped.step_dt)
@@ -191,10 +265,31 @@ def main() -> None:
     for gi, name in enumerate(("ankle", "knee", "hip", "neck")):
         vals = [r[10 + gi] for r in rows]
         print(f"  diag/dof_limit_hits_{name}: mean={sum(vals) / n:.1f}  max={max(vals)}")
+    for gi, name in enumerate(("neck_pitch", "head_pitch", "head_yaw", "head_roll")):
+        vals = [r[18 + gi] for r in rows if r[18 + gi] >= 0]
+        if vals:
+            print(f"  diag/dof_limit_hits_{name}: mean={sum(vals) / len(vals):.1f}  max={max(vals)}")
+    hra = [r[22] for r in rows]
+    hra_abs = [r[23] for r in rows]
+    hrt = [r[24] for r in rows]
+    hrp = [r[25] for r in rows]
+    hrp_abs = [r[26] for r in rows]
+    print("  head_roll flail check (limit +/-17 deg):")
+    print(f"    action offset:   mean={sum(hra) / n:+.3f} rad  max|.|={max(hra_abs):.3f} rad")
+    print(f"    commanded target: max|.|={max(hrt):.1f} deg")
+    print(f"    actual position:  mean={sum(hrp) / n:+.1f} deg  max|.|={max(hrp_abs):.1f} deg")
     stalls = sum(r[14] for r in rows)
     print(f"  diag/stall_rate: {stalls}/{n} ({100 * stalls / n:5.1f}%)")
     sat = [r[15] for r in rows]
     print(f"  diag/action_saturation: mean={sum(sat) / n:.3f}  max={max(sat):.3f}")
+    pe = [r[16] for r in rows if r[16] >= 0.0]
+    print("  diag/pitch_track_error (in-window |ω-4.5|):")
+    if pe:
+        print(f"    mean={sum(pe) / len(pe):.2f} rad/s  n={len(pe)}/{n}")
+    else:
+        print("    none in window")
+    cmv = [r[17] for r in rows]
+    print(f"  diag/countermovement (B reward): mean={sum(cmv) / n:.4f}  max={max(cmv):.4f}")
 
 
 if __name__ == "__main__":
