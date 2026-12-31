@@ -7835,6 +7835,7 @@ def roulade_stand_tax(
 def roulade_head_action_l2(
     env: ManagerBasedRlEnv,
     deadband: float = 0.1,
+    joint_indices: tuple = (7, 8),
     gate_lo: float = math.radians(260.0),
     gate_hi: float = math.radians(330.0),
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -7873,8 +7874,55 @@ def roulade_head_action_l2(
         return torch.zeros(env.num_envs, device=env.device)
     ids = _servo_joint_ids(env, asset)
     lim = asset.data.joint_pos_limits[:, ids]  # (N, n_servo, 2)
-    half = (lim[:, 5:9, 1] - lim[:, 5:9, 0]) / 2.0  # neck half-ranges (N, 4)
-    norm = actions[:, 5:9].abs() / half.clamp(min=1e-3)
+    j = list(joint_indices)  # servo indices; default (7,8) = head_yaw, head_roll
+    half = (lim[:, j, 1] - lim[:, j, 0]) / 2.0  # (N, len(j))
+    norm = actions[:, j].abs() / half.clamp(min=1e-3)
+    excess = torch.clamp(norm - deadband, min=0.0)
+    cost = excess.sum(dim=-1)
+    gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+    return cost * gate
+
+
+def roulade_head_pos_l2(
+    env: ManagerBasedRlEnv,
+    deadband: float = 0.1,
+    joint_indices: tuple = (5, 6),
+    gate_lo: float = math.radians(260.0),
+    gate_hi: float = math.radians(330.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Post-roll POSITION penalty for the gravity-droop pitch joints
+    (neck_pitch, head_pitch), gated to roll completion.
+
+    Why POSITION here and ACTION (roulade_head_action_l2) for the flail joints:
+    the head is heavy (0.19 kg, ~38% of mass) and juts forward, so after the roll
+    neck_pitch/head_pitch sag forward-down unless the servo actively holds them
+    (eval of model_10250: head_pitch +22 deg, neck_pitch +8 deg). Holding against
+    gravity needs a NON-ZERO command, so an action-magnitude penalty would tax
+    the very holding we want and fight the fix. A position penalty scores the sag
+    directly and is safe here because the head sits well INSIDE its ±86 deg limit
+    (not saturated — unlike the pegged head_roll the old neck_joint_pos_l2 could
+    not price). Gated post-roll (require_head=True) so the chin-tuck stays free.
+
+    Position error normalised by each joint's half-range (same scale as the
+    action penalty); linear relu so the gradient is constant down to HOME.
+
+        norm_j = |q_j - q0_j| / half_range_j
+        penalty = sum_j relu(norm_j - deadband)
+
+    Positive quantity; use a NEGATIVE weight. ``deadband`` = fraction of range free.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    ids = _servo_joint_ids(env, asset)
+    j = list(joint_indices)
+    eo = [ids[i] for i in j]  # entity-local joint ids
+    q = asset.data.joint_pos[:, eo]
+    q0 = asset.data.default_joint_pos[:, eo]
+    lim = asset.data.joint_pos_limits[:, eo]  # (N, len(j), 2)
+    half = (lim[..., 1] - lim[..., 0]) / 2.0
+    err = q - q0
+    norm = err.abs() / half.clamp(min=1e-3)
     excess = torch.clamp(norm - deadband, min=0.0)
     cost = excess.sum(dim=-1)
     gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)

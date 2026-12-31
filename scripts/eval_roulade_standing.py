@@ -149,6 +149,7 @@ def main() -> None:
             ids = dones.nonzero(as_tuple=False).squeeze(-1)
             asset = env.unwrapped.scene["robot"]
             neck_final = asset.data.joint_pos[:, neck_idx]  # (N, 4) neck/head pose
+            neck_act_final = env.unwrapped.action_manager.action[:, neck_idx]  # (N, 4)
             q = asset.data.root_link_quat_w
             upright = 1.0 - 2.0 * (q[:, 1] ** 2 + q[:, 2] ** 2)
             z = (
@@ -199,6 +200,7 @@ def main() -> None:
                         math.degrees(float(hr_pos_acc[i] / max(float(hr_cnt[i]), 1.0))),
                         math.degrees(float(hr_pos_absmax[i])),
                         *[math.degrees(float(neck_final[i, k])) for k in range(4)],
+                        *[math.degrees(float(neck_act_final[i, k])) for k in range(4)],
                     )
                 )
             ep_completed[ids] = False
@@ -296,10 +298,12 @@ def main() -> None:
         labels = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
         print(f"  post-roll head pose (final step, deg; completed n={nc}):")
         for k, name in enumerate(labels):
-            vals = [r[27 + k] for r in comp]
+            pos = [r[27 + k] for r in comp]
+            act = [r[31 + k] for r in comp]
             print(
-                f"    {name:<11s} mean={sum(vals) / nc:+6.1f}  "
-                f"max|.|={max(abs(v) for v in vals):5.1f}"
+                f"    {name:<11s} pos mean={sum(pos) / nc:+6.1f}  "
+                f"max|.|={max(abs(v) for v in pos):5.1f}   "
+                f"act mean={sum(act) / nc:+7.1f}"
             )
     stalls = sum(r[14] for r in rows)
     print(f"  diag/stall_rate: {stalls}/{n} ({100 * stalls / n:5.1f}%)")

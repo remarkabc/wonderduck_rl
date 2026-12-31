@@ -319,7 +319,18 @@ def make_roulade_config(*, play=False):
     cfg.rewards["roulade_head_action_l2"] = RewardTermCfg(
         func=microduck_mdp.roulade_head_action_l2,
         weight=-0.15,
-        params={"deadband": 0.1},
+        params={"deadband": 0.1, "joint_indices": (7, 8)},  # head_yaw, head_roll
+    )
+    #
+    # 9g. Post-roll PITCH recenter: POSITION penalty on the gravity-droop joints
+    #     (neck_pitch=5, head_pitch=6). The heavy head sags forward-down after
+    #     the roll unless actively held; an action penalty would tax that holding
+    #     command, so price the position instead (safe: head is inside its ±86deg
+    #     limit, not saturated). Gated post-roll so the chin-tuck stays free.
+    cfg.rewards["roulade_head_pos_l2"] = RewardTermCfg(
+        func=microduck_mdp.roulade_head_pos_l2,
+        weight=-0.3,
+        params={"deadband": 0.1, "joint_indices": (5, 6)},
     )
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
