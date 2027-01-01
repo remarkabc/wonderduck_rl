@@ -44,7 +44,7 @@ def test_head_whip_retune_weights():
     """9750 -> hardware retune: shift momentum from head_roll whip to legs."""
     cfg, _ = make_roulade_config()
     assert cfg.rewards["roulade_countermovement"].weight == 1.0
-    assert cfg.rewards["roulade_overspeed"].params["omega_max"] == 4.0
+    assert cfg.rewards["roulade_overspeed"].params["omega_max"] == 5.0
     assert cfg.rewards["roulade_overspeed"].weight == -0.5
     assert cfg.rewards["neck_action_rate_l2"].weight == -0.5
 
@@ -57,3 +57,8 @@ def test_launch_vz_reward_is_registered():
     assert term.params["angle_lo"] == 0.0
     assert math.isclose(term.params["angle_hi"], math.radians(60.0))
     assert term.params["vz_scale"] == 0.25
+
+
+def test_foot_friction_range():
+    cfg, _ = make_roulade_config()
+    assert tuple(cfg.events["foot_friction"].params["ranges"]) == (0.2, 1.0)

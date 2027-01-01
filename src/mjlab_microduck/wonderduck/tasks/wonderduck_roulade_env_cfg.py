@@ -164,8 +164,11 @@ def make_roulade_config(*, play=False):
     reset["standing_omega_range"] = (0.0, 1.5)
 
     # 5. Head CoM randomization + foot friction use wonderduck conventions.
+    #    Retune 4 (upside-down apex stall): lower the foot-friction DR range
+    #    (0.4, 1.5) -> (0.2, 1.0) so the sim forces a stronger, more deliberate
+    #    push (the real floor may be slicker than the old range assumed).
     cfg.events["randomize_head_com"].params["asset_cfg"].body_names = HEAD_BODY_NAMES
-    cfg.events["foot_friction"].params["ranges"] = (0.4, 1.5)
+    cfg.events["foot_friction"].params["ranges"] = (0.2, 1.0)
     cfg.events["foot_friction"].params["asset_cfg"].geom_names = tuple(
         name for side in ("left", "right") for name in foot_collision_geom_names(side)
     )
@@ -337,7 +340,7 @@ def make_roulade_config(*, play=False):
         weight=-0.5,
     )
     cfg.rewards["roulade_overspeed"].weight = -0.5
-    cfg.rewards["roulade_overspeed"].params["omega_max"] = 4.0
+    cfg.rewards["roulade_overspeed"].params["omega_max"] = 5.0
 
     # 9e. REMOVED neck_joint_pos_l2 (head_yaw|head_roll). Eval showed head_roll is
     #     a STATIC +17deg stop brace the policy holds by commanding a huge action
@@ -418,6 +421,15 @@ def make_roulade_config(*, play=False):
     #     knee-bend jump needs the CoM thrown UP. Add roulade_launch_vz:
     #     upward trunk velocity while feet planted in 0-60 deg (weight 2.0,
     #     vz_scale 0.25 m/s).
+
+    #
+    # 9l. RETUNE 4 (upside-down apex stall). Real robot gets to ~180 deg
+    #     (upside down) but cannot cross the apex: it needs more angular
+    #     momentum. Sim is already 100% (~350 deg), so continuing on the same
+    #     rewards gives no gradient to roll faster. Relax the speed ceiling:
+    #     roulade_overspeed omega_max 4.0 -> 5.0 (weight stays -0.5; neck/head
+    #     whip penalties unchanged) so the policy carries more rotation through
+    #     the apex. Watch omega@60 and keep dof_limit_hits_neck low.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
