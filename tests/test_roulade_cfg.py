@@ -24,7 +24,7 @@ def test_head_pitch_position_penalty_stays_removed():
 def test_head_action_penalty_is_scoped_to_yaw_and_roll():
     cfg, _ = make_roulade_config()
     term = cfg.rewards["roulade_head_action_l2"]
-    assert term.weight == -0.15
+    assert term.weight == -0.5
     # action-channel indices: 5,6 = neck_pitch/head_pitch (balance-critical),
     # 7,8 = head_yaw/head_roll. Only the latter may be penalised.
     assert tuple(term.params["joint_indices"]) == (7, 8)
@@ -33,8 +33,17 @@ def test_head_action_penalty_is_scoped_to_yaw_and_roll():
 def test_feet_launch_reward_is_registered():
     cfg, _ = make_roulade_config()
     term = cfg.rewards["roulade_feet_launch"]
-    assert term.weight == 1.0
+    assert term.weight == 1.5
     assert term.params["feet_sensor_name"] == "feet_ground_contact_all"
     assert term.params["angle_lo"] == 0.0
     assert math.isclose(term.params["angle_hi"], math.radians(60.0))
     assert term.params["omega_norm"] == 2.0
+
+
+def test_head_whip_retune_weights():
+    """9750 -> hardware retune: shift momentum from head_roll whip to legs."""
+    cfg, _ = make_roulade_config()
+    assert cfg.rewards["roulade_countermovement"].weight == 1.0
+    assert cfg.rewards["roulade_overspeed"].params["omega_max"] == 4.5
+    assert cfg.rewards["roulade_overspeed"].weight == -0.5
+    assert cfg.rewards["neck_action_rate_l2"].weight == -0.3

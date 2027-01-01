@@ -262,7 +262,7 @@ def make_roulade_config(*, play=False):
     #     never pays during the tumble.
     cfg.rewards["roulade_feet_launch"] = RewardTermCfg(
         func=microduck_mdp.roulade_feet_launch,
-        weight=1.0,
+        weight=1.5,
         params={
             "feet_sensor_name": "feet_ground_contact_all",
             "angle_lo": 0.0,
@@ -286,7 +286,7 @@ def make_roulade_config(*, play=False):
     # B) reward the backward pre-load (eval showed 0/224 wound back).
     cfg.rewards["roulade_countermovement"] = RewardTermCfg(
         func=microduck_mdp.roulade_countermovement,
-        weight=0.5,
+        weight=1.0,
         params={
             "max_omega": 2.0,
             "frontier_lo": math.radians(20.0),
@@ -315,10 +315,10 @@ def make_roulade_config(*, play=False):
     #     the direct whip tax (the old 7 rad/s threshold never bit the 9.8 whip).
     cfg.rewards["neck_action_rate_l2"] = RewardTermCfg(
         func=microduck_mdp.neck_action_rate_l2,
-        weight=-0.1,
+        weight=-0.3,
     )
     cfg.rewards["roulade_overspeed"].weight = -0.5
-    cfg.rewards["roulade_overspeed"].params["omega_max"] = 5.0
+    cfg.rewards["roulade_overspeed"].params["omega_max"] = 4.5
 
     # 9e. REMOVED neck_joint_pos_l2 (head_yaw|head_roll). Eval showed head_roll is
     #     a STATIC +17deg stop brace the policy holds by commanding a huge action
@@ -338,7 +338,7 @@ def make_roulade_config(*, play=False):
     #     neutral. Positive quantity; negative weight. deadband = free fraction.
     cfg.rewards["roulade_head_action_l2"] = RewardTermCfg(
         func=microduck_mdp.roulade_head_action_l2,
-        weight=-0.15,
+        weight=-0.5,
         params={"deadband": 0.1, "joint_indices": (7, 8)},  # head_yaw, head_roll
     )
     #
@@ -354,6 +354,18 @@ def make_roulade_config(*, play=False):
     #     head_yaw/head_roll action penalty (9f), which recenters the head
     #     without touching the balance-critical pitch joints. Do NOT
     #     reintroduce a tight pitch position penalty.
+
+    #
+    # 9h. RETUNE (9750 -> hardware transfer). The 9750 eval showed 100% sim roll
+    #     but HEAD-WHIP powered: peak omega 7.3 rad/s, dof_limit_hits_head_roll
+    #     247/ep, head_roll commanded +24.6 rad and pinned at its +17deg stop,
+    #     while the legs contributed nothing (countermovement reward ~0). The
+    #     real robot cannot reproduce that head whip, so shift the momentum
+    #     SOURCE from head_roll to the legs. Strengthen feet_launch 1.0 -> 1.5
+    #     and countermovement 0.5 -> 1.0; suppress the whip: head_action_l2
+    #     -0.15 -> -0.5, overspeed omega_max 5.0 -> 4.5, neck_action_rate
+    #     -0.1 -> -0.3. Sim roll % may dip (it was 100% via the whip) - judge on
+    #     dof_limit_hits_head_roll and peak omega going DOWN, then hardware.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
