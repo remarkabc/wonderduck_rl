@@ -251,6 +251,26 @@ def make_roulade_config(*, play=False):
         },
     )
 
+    # 9a. Feet-launch momentum (standstill deployability). The stall is the
+    #     head+feet tripod at ~60-120 deg with omega~0; feet_off only pays once
+    #     the feet are OFF and omega>0, so at that stall it pays 0 and gives no
+    #     gradient to START the kick. This term pays the push-off directly:
+    #     forward pitch rate while the feet are still PLANTED, in the launch
+    #     window (accum 0 -> 60 deg, before the head-down tripod). Linear ramp
+    #     (constant gradient down to the stall, like pitch_track). Anti-farm:
+    #     omega=0 -> 0, feet must be planted, window closes at 60 deg so it
+    #     never pays during the tumble.
+    cfg.rewards["roulade_feet_launch"] = RewardTermCfg(
+        func=microduck_mdp.roulade_feet_launch,
+        weight=1.0,
+        params={
+            "feet_sensor_name": "feet_ground_contact_all",
+            "angle_lo": 0.0,
+            "angle_hi": math.radians(60.0),
+            "omega_norm": 2.0,
+        },
+    )
+
     # 9b. Sim2real run-2 shaping: (A) pitch-rate tracking, (B) countermovement.
     # A) tame the 10 rad/s whip toward the natural tumble ~4.5 rad/s.
     cfg.rewards["roulade_pitch_track"] = RewardTermCfg(
@@ -326,14 +346,14 @@ def make_roulade_config(*, play=False):
     #     neck_pitch/head_pitch). REGRESSION REVIEW (9750 -> 11500): it was
     #     added in fix3 and tightened in fix4 (deadband 0.1 -> 0.02, weight
     #     -0.3 -> -0.4). deadband 0.02 is ~1.8deg, far tighter than the ~10deg
-    #     forward-neck droop the probe (scripts/probe_head_pitch_authority.py)
-    #     proved is REQUIRED for balance (--force-head-level: forcing level
-    #     drops standing 100% -> 93.3%), and it pins the head (38% of mass) to
-    #     the sim default_joint_pos, the same HOME robotd checks to 1e-6 at
-    #     load. That is the change that regressed model_11500 (last known-good
-    #     ONNX: model_9750). Keep only the head_yaw/head_roll action penalty
-    #     (9f), which recenters the head without touching the balance-critical
-    #     pitch joints. Do NOT reintroduce a tight pitch position penalty.
+    #     forward-neck droop that is REQUIRED for balance (forcing neck_pitch/
+    #     head_pitch to HOME post-roll drops standing 100% -> 93.3%), and it
+    #     pins the head (38% of mass) to the sim default_joint_pos, the same
+    #     HOME robotd checks to 1e-6 at load. That is the change that regressed
+    #     model_11500 (last known-good ONNX: model_9750). Keep only the
+    #     head_yaw/head_roll action penalty (9f), which recenters the head
+    #     without touching the balance-critical pitch joints. Do NOT
+    #     reintroduce a tight pitch position penalty.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
@@ -415,6 +435,9 @@ def make_roulade_config(*, play=False):
         ),
         "diag/countermovement": dict(
             func=microduck_mdp.roulade_diag_countermovement, reduce="mean"
+        ),
+        "diag/feet_launch": dict(
+            func=microduck_mdp.roulade_diag_feet_launch, reduce="mean"
         ),
     }
     for _name, _kw in _diag_metrics.items():

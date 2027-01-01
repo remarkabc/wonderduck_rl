@@ -7,6 +7,8 @@ droop the probe proved is required for balance, and pinned the head (38% of
 mass) to the sim default_joint_pos. It was removed; keep only the
 head_yaw/head_roll ACTION penalty.
 """
+import math
+
 import mjlab_microduck.wonderduck.tasks  # noqa: F401  (registers wonderduck tasks)
 
 from mjlab_microduck.wonderduck.tasks.wonderduck_roulade_env_cfg import (
@@ -26,3 +28,13 @@ def test_head_action_penalty_is_scoped_to_yaw_and_roll():
     # action-channel indices: 5,6 = neck_pitch/head_pitch (balance-critical),
     # 7,8 = head_yaw/head_roll. Only the latter may be penalised.
     assert tuple(term.params["joint_indices"]) == (7, 8)
+
+
+def test_feet_launch_reward_is_registered():
+    cfg, _ = make_roulade_config()
+    term = cfg.rewards["roulade_feet_launch"]
+    assert term.weight == 1.0
+    assert term.params["feet_sensor_name"] == "feet_ground_contact_all"
+    assert term.params["angle_lo"] == 0.0
+    assert math.isclose(term.params["angle_hi"], math.radians(60.0))
+    assert term.params["omega_norm"] == 2.0

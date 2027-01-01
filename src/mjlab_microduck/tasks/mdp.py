@@ -7702,6 +7702,45 @@ def roulade_feet_off(
     return (head_contact & ~feet_contact).float() * in_window * rate
 
 
+def roulade_feet_launch(
+    env: ManagerBasedRlEnv,
+    feet_sensor_name: str = "feet_ground_contact_all",
+    angle_lo: float = 0.0,
+    angle_hi: float = math.radians(60.0),
+    omega_norm: float = 2.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward forward pitch rate while the feet are still PLANTED (launch).
+
+    The launch half of the kick: the legs extend and push off the floor and the
+    ground reaction drives the body into forward rotation while the feet are
+    still in contact. ``roulade_feet_off`` only pays once the feet are OFF and
+    omega>0, so at the head-down stall (omega~0, feet planted) it pays 0 and
+    gives no gradient to START the kick. This term prices that push-off directly:
+
+        reward = feet_planted * window(accum in [angle_lo, angle_hi])
+                 * clamp(omega_fwd / omega_norm, 0, 1)
+
+    Linear ramp (not Gaussian), same rationale as ``roulade_pitch_track``: the
+    gradient stays constant down to the stall instead of vanishing at omega=0.
+    Anti-farm: omega=0 pays nothing, the feet must be planted (not a
+    breakdance), and the window closes before the head-down tripod so the term
+    never pays during the tumble.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+
+    feet_planted = _sensor_any_contact(env, feet_sensor_name)
+    if feet_planted is None:
+        return torch.zeros(env.num_envs, device=env.device)
+
+    in_launch = ((accum > angle_lo) & (accum < angle_hi)).float()
+    omega_fwd = _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1]
+    rate = torch.clamp(torch.nan_to_num(omega_fwd, nan=0.0) / omega_norm, 0.0, 1.0)
+    return feet_planted.float() * in_launch * rate
+
+
 def roulade_landing_composite(
     env: ManagerBasedRlEnv,
     target_height: float,
@@ -7846,7 +7885,9 @@ def roulade_head_action_l2(
     huge joint_pos offsets that the joint limits clamp at the stop, so a POSITION
     penalty (neck_joint_pos_l2) saturates and cannot price the command
     (established by eval of model_8750/9500). This prices the COMMAND directly,
-    over the 4 neck joints (neck_pitch, head_pitch, head_yaw, head_roll). Gated
+    over the wired joints: the cfg passes (7, 8) = head_yaw, head_roll (the
+    balance-critical neck_pitch/head_pitch pitch pair is deliberately
+    excluded, see the cfg 9g note). Gated
     to the POST-ROLL phase (require_head=True) so the head whip stays free during
     the flip (it is the roll's motor) and is taxed only once the roll completes,
     driving the head back to FRONT (head_yaw~0) and LEVEL (all ~0).
@@ -7877,52 +7918,6 @@ def roulade_head_action_l2(
     j = list(joint_indices)  # servo indices; default (7,8) = head_yaw, head_roll
     half = (lim[:, j, 1] - lim[:, j, 0]) / 2.0  # (N, len(j))
     norm = actions[:, j].abs() / half.clamp(min=1e-3)
-    excess = torch.clamp(norm - deadband, min=0.0)
-    cost = excess.sum(dim=-1)
-    gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
-    return cost * gate
-
-
-def roulade_head_pos_l2(
-    env: ManagerBasedRlEnv,
-    deadband: float = 0.1,
-    joint_indices: tuple = (5, 6),
-    gate_lo: float = math.radians(260.0),
-    gate_hi: float = math.radians(330.0),
-    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
-) -> torch.Tensor:
-    """Post-roll POSITION penalty for the gravity-droop pitch joints
-    (neck_pitch, head_pitch), gated to roll completion.
-
-    Why POSITION here and ACTION (roulade_head_action_l2) for the flail joints:
-    the head is heavy (0.19 kg, ~38% of mass) and juts forward, so after the roll
-    neck_pitch/head_pitch sag forward-down unless the servo actively holds them
-    (eval of model_10250: head_pitch +22 deg, neck_pitch +8 deg). Holding against
-    gravity needs a NON-ZERO command, so an action-magnitude penalty would tax
-    the very holding we want and fight the fix. A position penalty scores the sag
-    directly and is safe here because the head sits well INSIDE its ±86 deg limit
-    (not saturated — unlike the pegged head_roll the old neck_joint_pos_l2 could
-    not price). Gated post-roll (require_head=True) so the chin-tuck stays free.
-
-    Position error normalised by each joint's half-range (same scale as the
-    action penalty); linear relu so the gradient is constant down to HOME.
-
-        norm_j = |q_j - q0_j| / half_range_j
-        penalty = sum_j relu(norm_j - deadband)
-
-    Positive quantity; use a NEGATIVE weight. ``deadband`` = fraction of range free.
-    """
-    asset: Entity = env.scene[asset_cfg.name]
-    _update_roulade_accum(env, asset)
-    ids = _servo_joint_ids(env, asset)
-    j = list(joint_indices)
-    eo = [ids[i] for i in j]  # entity-local joint ids
-    q = asset.data.joint_pos[:, eo]
-    q0 = asset.data.default_joint_pos[:, eo]
-    lim = asset.data.joint_pos_limits[:, eo]  # (N, len(j), 2)
-    half = (lim[..., 1] - lim[..., 0]) / 2.0
-    err = q - q0
-    norm = err.abs() / half.clamp(min=1e-3)
     excess = torch.clamp(norm - deadband, min=0.0)
     cost = excess.sum(dim=-1)
     gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
@@ -8226,4 +8221,26 @@ def roulade_diag_countermovement(
     log = extras.get("log") if isinstance(extras, dict) else None
     if log is not None:
         log["Metrics/roulade_countermovement"] = val.mean()
+    return val
+
+
+def roulade_diag_feet_launch(
+    env: ManagerBasedRlEnv,
+    omega_norm: float = 2.0,
+    angle_hi: float = math.radians(60.0),
+    feet_sensor_name: str = "feet_ground_contact_all",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Per-env feet-launch reward value; logs Metrics/roulade_feet_launch."""
+    val = roulade_feet_launch(
+        env,
+        feet_sensor_name=feet_sensor_name,
+        angle_hi=angle_hi,
+        omega_norm=omega_norm,
+        asset_cfg=asset_cfg,
+    )
+    extras = getattr(env, "extras", None)
+    log = extras.get("log") if isinstance(extras, dict) else None
+    if log is not None:
+        log["Metrics/roulade_feet_launch"] = val.mean()
     return val
