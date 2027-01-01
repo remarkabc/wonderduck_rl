@@ -7749,7 +7749,7 @@ def roulade_launch_vz(
     feet_sensor_name: str = "feet_ground_contact",
     angle_lo: float = 0.0,
     angle_hi: float = math.radians(60.0),
-    vz_scale: float = 0.5,
+    vz_scale: float = 0.25,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Reward the upward CoM velocity during the launch (knee-bend jump).
@@ -8289,7 +8289,7 @@ def roulade_diag_feet_launch(
 
 def roulade_diag_launch_vz(
     env: ManagerBasedRlEnv,
-    vz_scale: float = 0.5,
+    vz_scale: float = 0.25,
     angle_hi: float = math.radians(60.0),
     feet_sensor_name: str = "feet_ground_contact",
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,

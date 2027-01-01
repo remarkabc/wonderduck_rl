@@ -281,12 +281,12 @@ def make_roulade_config(*, play=False):
     #      the force-based feet_launch (push) with the upward launch (leap).
     cfg.rewards["roulade_launch_vz"] = RewardTermCfg(
         func=microduck_mdp.roulade_launch_vz,
-        weight=1.0,
+        weight=2.0,
         params={
             "feet_sensor_name": "feet_ground_contact",
             "angle_lo": 0.0,
             "angle_hi": math.radians(60.0),
-            "vz_scale": 0.5,
+            "vz_scale": 0.25,
         },
     )
 
@@ -416,8 +416,8 @@ def make_roulade_config(*, play=False):
     #     1.72x weight and omega@60 = 4.63, but on the real robot the feet
     #     dangle once the head plants (launch confined to 0-60 deg) and the
     #     knee-bend jump needs the CoM thrown UP. Add roulade_launch_vz:
-    #     upward trunk velocity while feet planted in 0-60 deg (weight 1.0,
-    #     vz_scale 0.5 m/s).
+    #     upward trunk velocity while feet planted in 0-60 deg (weight 2.0,
+    #     vz_scale 0.25 m/s).
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
