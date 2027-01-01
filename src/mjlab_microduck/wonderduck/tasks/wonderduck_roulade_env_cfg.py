@@ -273,6 +273,23 @@ def make_roulade_config(*, play=False):
         },
     )
 
+    # 9a2. Knee-bend JUMP launch (retune 3): reward the LEAP -- trunk upward
+    #      velocity while the feet are still planted, in the launch window
+    #      (accum 0 -> 60 deg). Human-style: bend knees then extend to throw
+    #      the CoM UP before the feet leave the ground. A limp tip-over has
+    #      vz<0 (CoM drops) and a head-whip vz~=0 -> both pay 0. Complements
+    #      the force-based feet_launch (push) with the upward launch (leap).
+    cfg.rewards["roulade_launch_vz"] = RewardTermCfg(
+        func=microduck_mdp.roulade_launch_vz,
+        weight=1.0,
+        params={
+            "feet_sensor_name": "feet_ground_contact",
+            "angle_lo": 0.0,
+            "angle_hi": math.radians(60.0),
+            "vz_scale": 0.5,
+        },
+    )
+
     # 9b. Sim2real run-2 shaping: (A) pitch-rate tracking, (B) countermovement.
     # A) tame the 10 rad/s whip toward the natural tumble ~4.5 rad/s.
     cfg.rewards["roulade_pitch_track"] = RewardTermCfg(
@@ -394,6 +411,14 @@ def make_roulade_config(*, play=False):
     #     scripts/probe_roulade_feet_launch.py to quantify the launch (peak force
     #     x weight, omega at 30/60 deg, peak leg speed). Resume from 9750.
 
+    #
+    # 9k. RETUNE 3b (jump launch). The probe showed the sim feet already push
+    #     1.72x weight and omega@60 = 4.63, but on the real robot the feet
+    #     dangle once the head plants (launch confined to 0-60 deg) and the
+    #     knee-bend jump needs the CoM thrown UP. Add roulade_launch_vz:
+    #     upward trunk velocity while feet planted in 0-60 deg (weight 1.0,
+    #     vz_scale 0.5 m/s).
+
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
     #     indices are canonical servo indices (wonderduck has 14 limited hinges,
@@ -477,6 +502,9 @@ def make_roulade_config(*, play=False):
         ),
         "diag/feet_launch": dict(
             func=microduck_mdp.roulade_diag_feet_launch, reduce="mean"
+        ),
+        "diag/launch_vz": dict(
+            func=microduck_mdp.roulade_diag_launch_vz, reduce="mean"
         ),
     }
     for _name, _kw in _diag_metrics.items():

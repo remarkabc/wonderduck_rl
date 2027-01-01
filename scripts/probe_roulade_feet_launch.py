@@ -70,6 +70,7 @@ def main() -> None:
     n = args.num_envs
     peak_force = torch.zeros(n, device=device)
     peak_leg_speed = torch.zeros(n, device=device)
+    peak_vz = torch.zeros(n, device=device)
     omega_30 = torch.full((n,), float("nan"), device=device)
     omega_60 = torch.full((n,), float("nan"), device=device)
     step_30 = torch.full((n,), -1, dtype=torch.long, device=device)
@@ -105,6 +106,8 @@ def main() -> None:
         peak_leg_speed = torch.where(
             in_launch, torch.maximum(peak_leg_speed, jv), peak_leg_speed
         )
+        vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+        peak_vz = torch.where(in_launch, torch.maximum(peak_vz, vz), peak_vz)
 
         c30 = (prev_accum < ANGLE_30) & (accum >= ANGLE_30) & torch.isnan(omega_30)
         omega_30 = torch.where(c30, omega_fwd, omega_30)
@@ -129,10 +132,12 @@ def main() -> None:
                         int(step_60[i]),
                         bool(latch[i]),
                         math.degrees(float(max_accum[i])),
+                        float(peak_vz[i]),
                     )
                 )
             peak_force[ids] = 0.0
             peak_leg_speed[ids] = 0.0
+            peak_vz[ids] = 0.0
             omega_30[ids] = float("nan")
             omega_60[ids] = float("nan")
             step_30[ids] = -1
@@ -157,9 +162,11 @@ def main() -> None:
     w60 = [r[3] for r in rows if not math.isnan(r[3])]
     s60 = [r[5] for r in rows if r[5] >= 0]
     completed = sum(1 for r in rows if r[6] and r[7] >= math.degrees(GATE_LO))
+    pvz = [r[8] for r in rows]
     print(f"evaluated {m} standing-start episodes (checkpoint {args.checkpoint})")
     print(f"  peak foot force x weight: mean={_mean(pf):.2f}  max={max(pf):.2f}")
     print(f"  peak leg joint speed:     mean={_mean(pl):.2f}  max={max(pl):.2f} rad/s")
+    print(f"  peak upward CoM speed:    mean={_mean(pvz):.2f}  max={max(pvz):.3f} m/s")
     print(f"  omega at 30 deg:          mean={_mean(w30):.2f} rad/s  n={len(w30)}/{m}")
     print(f"  omega at 60 deg:          mean={_mean(w60):.2f} rad/s  n={len(w60)}/{m}")
     if s60:

@@ -7744,6 +7744,42 @@ def roulade_feet_launch(
     return in_launch * push
 
 
+def roulade_launch_vz(
+    env: ManagerBasedRlEnv,
+    feet_sensor_name: str = "feet_ground_contact",
+    angle_lo: float = 0.0,
+    angle_hi: float = math.radians(60.0),
+    vz_scale: float = 0.5,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Reward the upward CoM velocity during the launch (knee-bend jump).
+
+    Human-style launch: bend the knees then extend to throw the CoM UP before
+    the feet leave the ground. The force-based ``roulade_feet_launch`` prices
+    the push; this prices the LEAP: trunk upward velocity while the feet are
+    still planted, in the launch window (accum 0 -> 60 deg).
+
+        reward = feet_planted * window(accum) * clamp(vz / vz_scale, 0, 1)
+
+    A limp tip-over has vz < 0 (CoM drops) -> 0; a head-whip has vz ~= 0 -> 0;
+    only a leg extension that launches the CoM up earns. Anti-farm: feet must
+    be planted (closes at take-off so the ballistic flight is not paid) and
+    the accumulator support gate already blocks pure-jump progress.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+
+    feet_planted = _sensor_any_contact(env, feet_sensor_name)
+    if feet_planted is None:
+        return torch.zeros(env.num_envs, device=env.device)
+
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+    reward = torch.clamp(vz / vz_scale, 0.0, 1.0)
+    in_launch = ((accum > angle_lo) & (accum < angle_hi)).float()
+    return in_launch * feet_planted.float() * reward
+
+
 def roulade_landing_composite(
     env: ManagerBasedRlEnv,
     target_height: float,
@@ -8248,4 +8284,26 @@ def roulade_diag_feet_launch(
     log = extras.get("log") if isinstance(extras, dict) else None
     if log is not None:
         log["Metrics/roulade_feet_launch"] = val.mean()
+    return val
+
+
+def roulade_diag_launch_vz(
+    env: ManagerBasedRlEnv,
+    vz_scale: float = 0.5,
+    angle_hi: float = math.radians(60.0),
+    feet_sensor_name: str = "feet_ground_contact",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Per-env launch-vz reward value; logs Metrics/roulade_launch_vz."""
+    val = roulade_launch_vz(
+        env,
+        feet_sensor_name=feet_sensor_name,
+        angle_hi=angle_hi,
+        vz_scale=vz_scale,
+        asset_cfg=asset_cfg,
+    )
+    extras = getattr(env, "extras", None)
+    log = extras.get("log") if isinstance(extras, dict) else None
+    if log is not None:
+        log["Metrics/roulade_launch_vz"] = val.mean()
     return val
