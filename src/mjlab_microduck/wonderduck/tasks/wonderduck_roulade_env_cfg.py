@@ -254,20 +254,22 @@ def make_roulade_config(*, play=False):
     # 9a. Feet-launch momentum (standstill deployability). The stall is the
     #     head+feet tripod at ~60-120 deg with omega~0; feet_off only pays once
     #     the feet are OFF and omega>0, so at that stall it pays 0 and gives no
-    #     gradient to START the kick. This term pays the push-off directly:
-    #     forward pitch rate while the feet are still PLANTED, in the launch
-    #     window (accum 0 -> 60 deg, before the head-down tripod). Linear ramp
-    #     (constant gradient down to the stall, like pitch_track). Anti-farm:
-    #     omega=0 -> 0, feet must be planted, window closes at 60 deg so it
-    #     never pays during the tumble.
+    #     gradient to START the kick. This term prices the PUSH-OFF directly:
+    #     the feet ground-reaction force ABOVE body weight during the launch
+    #     window (accum 0 -> 60 deg, before the head-down tripod), normalised by
+    #     weight and clamped at force_span x weight. The old velocity form
+    #     (forward omega while planted) rewarded the RESULT and could not see a
+    #     limp push; force-based prices the leg extension that GENERATES it.
+    #     Anti-farm: standing pays ~0 (F~=weight), feet-off ~0 (F~=0), window
+    #     closes at 60 deg so it never pays during the tumble.
     cfg.rewards["roulade_feet_launch"] = RewardTermCfg(
         func=microduck_mdp.roulade_feet_launch,
         weight=1.5,
         params={
-            "feet_sensor_name": "feet_ground_contact_all",
+            "feet_sensor_name": "feet_ground_contact",
             "angle_lo": 0.0,
             "angle_hi": math.radians(60.0),
-            "omega_norm": 2.0,
+            "force_span": 1.0,
         },
     )
 
@@ -382,6 +384,15 @@ def make_roulade_config(*, play=False):
     #     the flail tax: neck_action_rate -0.3 -> -0.5, overspeed omega_max
     #     4.5 -> 4.0. Target: peak omega ~4.5, total neck limit-hits down, and
     #     level post-roll head (+55/+83deg -> ~0). Watch over-rotation.
+
+    #
+    # 9j. RETUNE 3 (10000 -> hardware transfer). The 10000 eval showed the whip
+    #     gone (neck 422 -> 63 hits) but the LEG launch still weak (countermove
+    #     ~0, feet_launch 0.04). Upgrade roulade_feet_launch from velocity-based
+    #     (forward omega while planted) to FORCE-based (feet ground reaction
+    #     above body weight during 0-60 deg), and add
+    #     scripts/probe_roulade_feet_launch.py to quantify the launch (peak force
+    #     x weight, omega at 30/60 deg, peak leg speed). Resume from 9750.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group

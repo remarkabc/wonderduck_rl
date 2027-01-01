@@ -7704,41 +7704,44 @@ def roulade_feet_off(
 
 def roulade_feet_launch(
     env: ManagerBasedRlEnv,
-    feet_sensor_name: str = "feet_ground_contact_all",
+    feet_sensor_name: str = "feet_ground_contact",
     angle_lo: float = 0.0,
     angle_hi: float = math.radians(60.0),
-    omega_norm: float = 2.0,
+    force_span: float = 1.0,
+    gravity: float = 9.81,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
-    """Reward forward pitch rate while the feet are still PLANTED (launch).
+    """Reward the feet PUSHING OFF (ground-reaction force) during the launch.
 
     The launch half of the kick: the legs extend and push off the floor and the
-    ground reaction drives the body into forward rotation while the feet are
-    still in contact. ``roulade_feet_off`` only pays once the feet are OFF and
-    omega>0, so at the head-down stall (omega~0, feet planted) it pays 0 and
-    gives no gradient to START the kick. This term prices that push-off directly:
+    ground reaction drives the body into forward rotation before the head plants.
+    The old velocity form (forward omega while feet planted) rewarded the RESULT
+    and could not see a limp push; this prices the PUSH directly:
 
-        reward = feet_planted * window(accum in [angle_lo, angle_hi])
-                 * clamp(omega_fwd / omega_norm, 0, 1)
+        reward = window(accum in [angle_lo, angle_hi])
+                 * clamp(relu(F_feet - m*g) / (force_span * m*g), 0, 1)
 
-    Linear ramp (not Gaussian), same rationale as ``roulade_pitch_track``: the
-    gradient stays constant down to the stall instead of vanishing at omega=0.
-    Anti-farm: omega=0 pays nothing, the feet must be planted (not a
-    breakdance), and the window closes before the head-down tripod so the term
-    never pays during the tumble.
+    F_feet is the net foot contact force magnitude (plate sensor), m*g the body
+    weight computed from the model (tracks DR mass scaling). Standing pays
+    nothing (F ~= m*g); a push above weight pays linearly up to force_span x
+    weight. Anti-farm: standing / feet-off (F ~= 0) / past the window pay 0.
     """
     asset: Entity = env.scene[asset_cfg.name]
     _update_roulade_accum(env, asset)
     accum, _, _ = _roulade_state(env)
 
-    feet_planted = _sensor_any_contact(env, feet_sensor_name)
-    if feet_planted is None:
+    if feet_sensor_name not in env.scene.sensors:
         return torch.zeros(env.num_envs, device=env.device)
+    sensor = env.scene.sensors[feet_sensor_name]
+    forces = torch.nan_to_num(sensor.data.force, nan=0.0)  # (N, K, 3)
+    force_mag = torch.norm(forces.sum(dim=1), dim=1)       # (N,)
+
+    weight = env.sim.model.body_mass.sum(dim=1) * gravity  # (N,) body weight
+    denom = (force_span * weight).clamp(min=1e-3)
+    push = torch.clamp((force_mag - weight) / denom, 0.0, 1.0)
 
     in_launch = ((accum > angle_lo) & (accum < angle_hi)).float()
-    omega_fwd = _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1]
-    rate = torch.clamp(torch.nan_to_num(omega_fwd, nan=0.0) / omega_norm, 0.0, 1.0)
-    return feet_planted.float() * in_launch * rate
+    return in_launch * push
 
 
 def roulade_landing_composite(
@@ -8226,9 +8229,10 @@ def roulade_diag_countermovement(
 
 def roulade_diag_feet_launch(
     env: ManagerBasedRlEnv,
-    omega_norm: float = 2.0,
+    force_span: float = 1.0,
+    gravity: float = 9.81,
     angle_hi: float = math.radians(60.0),
-    feet_sensor_name: str = "feet_ground_contact_all",
+    feet_sensor_name: str = "feet_ground_contact",
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
     """Per-env feet-launch reward value; logs Metrics/roulade_feet_launch."""
@@ -8236,7 +8240,8 @@ def roulade_diag_feet_launch(
         env,
         feet_sensor_name=feet_sensor_name,
         angle_hi=angle_hi,
-        omega_norm=omega_norm,
+        force_span=force_span,
+        gravity=gravity,
         asset_cfg=asset_cfg,
     )
     extras = getattr(env, "extras", None)

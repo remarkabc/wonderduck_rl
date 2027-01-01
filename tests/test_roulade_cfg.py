@@ -34,10 +34,10 @@ def test_feet_launch_reward_is_registered():
     cfg, _ = make_roulade_config()
     term = cfg.rewards["roulade_feet_launch"]
     assert term.weight == 1.5
-    assert term.params["feet_sensor_name"] == "feet_ground_contact_all"
+    assert term.params["feet_sensor_name"] == "feet_ground_contact"
     assert term.params["angle_lo"] == 0.0
     assert math.isclose(term.params["angle_hi"], math.radians(60.0))
-    assert term.params["omega_norm"] == 2.0
+    assert term.params["force_span"] == 1.0
 
 
 def test_head_whip_retune_weights():
