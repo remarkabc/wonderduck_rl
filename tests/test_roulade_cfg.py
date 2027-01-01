@@ -1,0 +1,28 @@
+"""Regression guards for the wonderduck roulade reward config.
+
+model_11500 regressed (last known-good ONNX = model_9750). The change was the
+post-roll neck_pitch/head_pitch POSITION penalty ``roulade_head_pos_l2``
+(deadband 0.02 ~= 1.8deg, weight -0.4): it fought the ~10deg forward-neck
+droop the probe proved is required for balance, and pinned the head (38% of
+mass) to the sim default_joint_pos. It was removed; keep only the
+head_yaw/head_roll ACTION penalty.
+"""
+import mjlab_microduck.wonderduck.tasks  # noqa: F401  (registers wonderduck tasks)
+
+from mjlab_microduck.wonderduck.tasks.wonderduck_roulade_env_cfg import (
+    make_roulade_config,
+)
+
+
+def test_head_pitch_position_penalty_stays_removed():
+    cfg, _ = make_roulade_config()
+    assert "roulade_head_pos_l2" not in cfg.rewards
+
+
+def test_head_action_penalty_is_scoped_to_yaw_and_roll():
+    cfg, _ = make_roulade_config()
+    term = cfg.rewards["roulade_head_action_l2"]
+    assert term.weight == -0.15
+    # action-channel indices: 5,6 = neck_pitch/head_pitch (balance-critical),
+    # 7,8 = head_yaw/head_roll. Only the latter may be penalised.
+    assert tuple(term.params["joint_indices"]) == (7, 8)

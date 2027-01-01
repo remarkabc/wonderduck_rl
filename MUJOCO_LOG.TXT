@@ -58,3 +58,7 @@ WARNING Thu Dec 31 21:52:44 2026: Attach conflict when attaching 'biped_training
 timestep: parent has 0.002, child has 0.005, keeping parent value
 integrator: parent has 0, child has 3, keeping parent value
 
+WARNING Thu Dec 31 22:25:35 2026: Attach conflict when attaching 'biped_training' to 'mjlab scene', policy is 'warning'
+timestep: parent has 0.002, child has 0.005, keeping parent value
+integrator: parent has 0, child has 3, keeping parent value
+

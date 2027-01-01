@@ -322,23 +322,18 @@ def make_roulade_config(*, play=False):
         params={"deadband": 0.1, "joint_indices": (7, 8)},  # head_yaw, head_roll
     )
     #
-    # 9g. Post-roll PITCH recenter: POSITION penalty on the gravity-droop joints
-    #     (neck_pitch=5, head_pitch=6). PROBE RESULT (scripts/probe_head_pitch_authority.py):
-    #     the servo is NOT saturated — it tracks HOME+action within ~3deg across
-    #     the whole range (head can reach -43..+49deg), and HOME (np 23.6 / hp 20.0)
-    #     puts the head LEVEL (+2.9deg). So the residual "head down" (~-11deg at
-    #     model_10750) is a POLICY choice, not physics: it commands neck_pitch
-    #     ~-10deg below HOME and never gets pulled back. The penalty was simply
-    #     too weak — deadband 0.1 (≈9deg) swallowed the 12deg neck error
-    #     (excess 0.029 → ~-0.009/step, ~0). v2: deadband 0.02 (≈1.8deg), so the
-    #     ~12deg neck sag pays ~0.05/step (~10/episode) and the gradient is real.
-    #     Gated post-roll so the chin-tuck stays free. Re-tune weight −0.4 → −0.7
-    #     if the head is still down after ~500 iters.
-    cfg.rewards["roulade_head_pos_l2"] = RewardTermCfg(
-        func=microduck_mdp.roulade_head_pos_l2,
-        weight=-0.4,
-        params={"deadband": 0.02, "joint_indices": (5, 6)},
-    )
+    # 9g. REMOVED roulade_head_pos_l2 (post-roll PITCH position penalty on
+    #     neck_pitch/head_pitch). REGRESSION REVIEW (9750 -> 11500): it was
+    #     added in fix3 and tightened in fix4 (deadband 0.1 -> 0.02, weight
+    #     -0.3 -> -0.4). deadband 0.02 is ~1.8deg, far tighter than the ~10deg
+    #     forward-neck droop the probe (scripts/probe_head_pitch_authority.py)
+    #     proved is REQUIRED for balance (--force-head-level: forcing level
+    #     drops standing 100% -> 93.3%), and it pins the head (38% of mass) to
+    #     the sim default_joint_pos, the same HOME robotd checks to 1e-6 at
+    #     load. That is the change that regressed model_11500 (last known-good
+    #     ONNX: model_9750). Keep only the head_yaw/head_roll action penalty
+    #     (9f), which recenters the head without touching the balance-critical
+    #     pitch joints. Do NOT reintroduce a tight pitch position penalty.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
