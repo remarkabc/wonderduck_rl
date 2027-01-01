@@ -5,7 +5,7 @@ post-roll neck_pitch/head_pitch POSITION penalty ``roulade_head_pos_l2``
 (deadband 0.02 ~= 1.8deg, weight -0.4): it fought the ~10deg forward-neck
 droop the probe proved is required for balance, and pinned the head (38% of
 mass) to the sim default_joint_pos. It was removed; keep only the
-head_yaw/head_roll ACTION penalty.
+head ACTION penalty (all 4 neck joints, post-roll).
 """
 import math
 
@@ -21,13 +21,13 @@ def test_head_pitch_position_penalty_stays_removed():
     assert "roulade_head_pos_l2" not in cfg.rewards
 
 
-def test_head_action_penalty_is_scoped_to_yaw_and_roll():
+def test_head_action_penalty_covers_all_neck_joints():
     cfg, _ = make_roulade_config()
     term = cfg.rewards["roulade_head_action_l2"]
     assert term.weight == -0.5
-    # action-channel indices: 5,6 = neck_pitch/head_pitch (balance-critical),
-    # 7,8 = head_yaw/head_roll. Only the latter may be penalised.
-    assert tuple(term.params["joint_indices"]) == (7, 8)
+    # action-channel indices: 5,6 = neck_pitch/head_pitch, 7,8 = head_yaw/
+    # head_roll. Retune 2 prices ALL 4 (the whip migrated to the pitch pair).
+    assert tuple(term.params["joint_indices"]) == (5, 6, 7, 8)
 
 
 def test_feet_launch_reward_is_registered():
@@ -44,6 +44,6 @@ def test_head_whip_retune_weights():
     """9750 -> hardware retune: shift momentum from head_roll whip to legs."""
     cfg, _ = make_roulade_config()
     assert cfg.rewards["roulade_countermovement"].weight == 1.0
-    assert cfg.rewards["roulade_overspeed"].params["omega_max"] == 4.5
+    assert cfg.rewards["roulade_overspeed"].params["omega_max"] == 4.0
     assert cfg.rewards["roulade_overspeed"].weight == -0.5
-    assert cfg.rewards["neck_action_rate_l2"].weight == -0.3
+    assert cfg.rewards["neck_action_rate_l2"].weight == -0.5

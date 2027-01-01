@@ -315,10 +315,10 @@ def make_roulade_config(*, play=False):
     #     the direct whip tax (the old 7 rad/s threshold never bit the 9.8 whip).
     cfg.rewards["neck_action_rate_l2"] = RewardTermCfg(
         func=microduck_mdp.neck_action_rate_l2,
-        weight=-0.3,
+        weight=-0.5,
     )
     cfg.rewards["roulade_overspeed"].weight = -0.5
-    cfg.rewards["roulade_overspeed"].params["omega_max"] = 4.5
+    cfg.rewards["roulade_overspeed"].params["omega_max"] = 4.0
 
     # 9e. REMOVED neck_joint_pos_l2 (head_yaw|head_roll). Eval showed head_roll is
     #     a STATIC +17deg stop brace the policy holds by commanding a huge action
@@ -336,10 +336,16 @@ def make_roulade_config(*, play=False):
     #     sum relu(norm - deadband)), so head_roll (±0.30 rad) and head_yaw
     #     (±2.09 rad) are priced fairly and the gradient stays constant down to
     #     neutral. Positive quantity; negative weight. deadband = free fraction.
+    #     v3 (retune 2): joint_indices (7,8) -> (5,6,7,8). The model_10000 eval
+    #     showed the head_roll whip fixed (247 -> 61 hits) but migrated to the
+    #     PITCH pair (neck_pitch 0 -> 176, head_pitch 7 -> 185 hits, head thrown
+    #     back +55/+83deg post-roll). Price all 4 neck joints post-roll. Still an
+    #     ACTION penalty (NOT the removed POSITION head_pos_l2), so it does not
+    #     pin the head to HOME; the post-roll gate keeps the flip free.
     cfg.rewards["roulade_head_action_l2"] = RewardTermCfg(
         func=microduck_mdp.roulade_head_action_l2,
         weight=-0.5,
-        params={"deadband": 0.1, "joint_indices": (7, 8)},  # head_yaw, head_roll
+        params={"deadband": 0.1, "joint_indices": (5, 6, 7, 8)},  # all 4 neck joints
     )
     #
     # 9g. REMOVED roulade_head_pos_l2 (post-roll PITCH position penalty on
@@ -366,6 +372,16 @@ def make_roulade_config(*, play=False):
     #     -0.15 -> -0.5, overspeed omega_max 5.0 -> 4.5, neck_action_rate
     #     -0.1 -> -0.3. Sim roll % may dip (it was 100% via the whip) - judge on
     #     dof_limit_hits_head_roll and peak omega going DOWN, then hardware.
+
+    #
+    # 9i. RETUNE 2 (10000 -> hardware transfer). The 10000 eval showed the
+    #     head_roll whip fixed (247 -> 61 hits) but MIGRATED to neck_pitch/
+    #     head_pitch (0/7 -> 176/185 hits, head thrown back +55/+83deg) and
+    #     peak omega still 6.4 rad/s, over-rotation up to 686deg. Close the
+    #     pitch hole: head_action_l2 joint_indices (7,8) -> (5,6,7,8); crank
+    #     the flail tax: neck_action_rate -0.3 -> -0.5, overspeed omega_max
+    #     4.5 -> 4.0. Target: peak omega ~4.5, total neck limit-hits down, and
+    #     level post-roll head (+55/+83deg -> ~0). Watch over-rotation.
 
     # 10. Diagnostic metrics (cfg.metrics -> Episode_Metrics/diag/*).
     #     Measurement-only: no effect on the reward or the policy. Joint group
