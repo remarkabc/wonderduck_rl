@@ -244,3 +244,37 @@ to keep the crown once the élan (momentum bootstrap) is cut; `roulade_progress`
 - **Validation:** re-eval at ~4500, ~5500, ~7000 — crown latch ≥85% through the
   anneal while head-whip keeps falling toward <5%.
 
+### Iteration 5 (after eval of resume_5/model_4000)
+
+The gentler anneal + head_pivot 3.0 held the crown better than the cliff
+(crown latch **78.1%** vs 64.3%), but the head_pivot 3.0 bump over-tucked the
+head and destroyed the recenter: `head_pitch` mean **55.0°** (HOME 20° → 35°
+past home; legit brace is ~38°), `head_level (≤45°)` **0/224**.
+
+| metric | resume_4 @4250 (pivot 2.0, cliff) | resume_5 @4000 (pivot 3.0, gentle) |
+|---|---|---|
+| crown latch | 64.3% | **78.1%** |
+| head recenter | 12.9% | **0%** |
+| head_pitch | 48.8° | **55.0°** |
+| head-whip | 10.3% | 16.5% |
+| peak ω | 5.27 | 5.36 |
+
+Run at matching iter 4000: the gentle anneal *lowers* head_pitch (less panic-
+brace than the cliff), so head_pivot 3.0 must add ≥6° on top — it is the
+over-tuck. The gentler élan anneal, not a stronger crown anchor, is the real
+crown fix.
+
+- **Fix (`wonderduck_roulade_env_cfg.py`):**
+  1. `roulade_head_pivot` **3.0 → 2.0** (revert; back to the recipe value that
+     gave 98.2% recenter + 94.6% crown at resume_4/model_3250).
+  2. `roulade_head_action_l2` **−0.5 → −0.8** — the Iteration-2 fallback, and
+     the term that counters the élan-anneal over-brace. Gated post-roll
+     (`require_head=True`, 260–330°) so it cannot fight the crown tuck.
+  3. Keep the gentler élan anneal (Iteration 4).
+- **Resume from `resume_4/model_3250.pt`** (clean crown 94.6% + recenter 98.2%)
+  so the corrected reward balance applies from the start of the anneal.
+- **Expected:** crown ~70–78% (gentle anneal > 64.3% cliff), recenter recovers
+  to ~90% (pivot 2.0 + `head_action_l2` −0.8), whip keeps falling.
+- **Tradeoff:** accepting a few crown points (78% → ~72%) in exchange for the
+  recenter, which is the binding constraint (0% vs 80% target).
+
