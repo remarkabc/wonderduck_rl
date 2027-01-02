@@ -99,8 +99,12 @@ def make_roulade_config(*, play=False):
     # 1b. Contact budget. The full-contact robot (70 collision geoms) plus the
     #     added ground contacts overflows the inherited microduck nconmax=35
     #     when the head, body and legs all touch during the roll (dropped
-    #     contacts -> unstable whip). Use the velocity/velstand budget of 200.
-    cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 200)
+    #     contacts -> unstable whip). The broadphase overflow only needs ~36,
+    #     so 64 clears it with headroom. Do NOT raise to 200: mujoco_warp sizes
+    #     the CCD buffers as nconmax * nworld * nmaxpolygon (172 for the head
+    #     mesh), which at 8192 envs is ~26 GB of CCD buffers -> CUDA OOM on a
+    #     24 GB GPU (64 is ~8 GB).
+    cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 64)
 
     # 2. Head-ground pivot -> wonderduck head geoms (sensor name load-bearing).
     head_sensor = ContactSensorCfg(

@@ -178,8 +178,12 @@ head recenter 25% (`head_level=N` ~all 224), and a MuJoCo **broadphase overflow*
 - Root cause of the overflow: the Wonderduck roulade inherited the microduck
   base `nconmax=35`, but the full-contact robot (70 geoms + ground contacts)
   overflows when head+body+legs touch during the roll → dropped contacts →
-  unstable whip. Fix: `cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 200)` in
-  `make_roulade_config` (velocity/velstand budget).
+  unstable whip. The overflow only needs ~36 contacts, so fix with
+  `cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 64)` in `make_roulade_config`.
+- **Do NOT set nconmax=200**: mujoco_warp sizes the CCD buffers as
+  `nconmax * nworld * nmaxpolygon` (172 for the Wonderduck head mesh); at 8192
+  envs that is ~26 GB of CCD buffers → CUDA OOM on the 24 GB GPU (64 is ~8 GB,
+  ~1.8× the known-good 35).
 - Head-whip + head recenter: the reward stack now matches dev's final recipe
   exactly (`whip = 0.5·(ω−5.0)²`, `head_action_l2 (5,6,7,8) −0.5`,
   `neck_action_rate_l2 −0.5`); those behaviors emerged at dev iter 9750–10500
