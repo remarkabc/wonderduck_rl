@@ -215,14 +215,15 @@ def make_roulade_config(*, play=False):
             "omega_zero": 0.5,
         },
     )
-    # Iteration 5: post-roll head recenter -0.5 -> -0.8 (plan's Iteration-2
-    # fallback). The élan anneal raises head_pitch even at head_pivot 2.0
-    # (40.5°->48.8°, over-brace); this post-roll-gated term is what pulls the
-    # head back below HEAD_LEVEL_MAX_DEG=45° without touching the crown tuck
-    # (it only fires at accum 260-330° with require_head=True).
+    # Iteration 6: post-roll head recenter -0.8 -> -1.5. The resume_6 anneal
+    # showed -0.8 is overwhelmed as momentum drains: head_pitch crept 40.5° ->
+    # 45.8° and the recenter crashed 96.9% -> 37.9% by iter 5000 (élan 0.12).
+    # Roughly double the post-roll pull to drag head_pitch back under 40° while
+    # head_pivot 2.5 strengthens the crown. Gated to 260-330° (require_head), so
+    # it still cannot fight the roll-time crown tuck.
     cfg.rewards["roulade_head_action_l2"] = RewardTermCfg(
         func=microduck_mdp.roulade_head_action_l2,
-        weight=-0.8,
+        weight=-1.5,
         params={"deadband": 0.1, "joint_indices": _NECK_JOINTS},
     )
     # Feet-off kick (ported from dev's final stack): reward lifting the feet
@@ -244,13 +245,13 @@ def make_roulade_config(*, play=False):
     )
 
     # 5. Wonderduck standing height + head-pivot retune on the kept terms.
-    # Iteration 5: head_pivot REVERTED 3.0 -> 2.0. The 3.0 bump (Iteration 4)
-    # held the crown (78.1%) but over-tucked the head (post-roll head_pitch 55°,
-    # 35° past HOME=20°) and destroyed the recenter (head_level 0%). The gentler
-    # élan anneal — not a stronger anchor — is the real crown fix; the recenter
-    # is now carried by roulade_head_action_l2 -0.8 (below).
+    # Iteration 6: head_pivot 2.0 -> 2.5. The 2.0 anchor let the crown crash to
+    # 56.7% by iter 5000 as the élan annealed; the 3.0 run held 78.1% but
+    # over-tucked to a 55° head_pitch. 2.5 is the middle: recover the crown
+    # without the full 3.0 tuck, with head_action_l2 -1.5 (above) holding the
+    # post-roll recenter.
     # See docs/plans/2027-01-02-crown-roulade-training.md.
-    cfg.rewards["roulade_head_pivot"].weight = 2.0
+    cfg.rewards["roulade_head_pivot"].weight = 2.5
     cfg.rewards["roulade_head_pivot"].params["rate_norm"] = 1.0
     cfg.rewards["roulade_head_pivot"].params["angle_lo"] = math.radians(15.0)
     cfg.rewards["roulade_stand_tax"].params["target_height"] = z

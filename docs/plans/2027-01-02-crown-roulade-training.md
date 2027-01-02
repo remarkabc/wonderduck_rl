@@ -278,3 +278,35 @@ crown fix.
 - **Tradeoff:** accepting a few crown points (78% → ~72%) in exchange for the
   recenter, which is the binding constraint (0% vs 80% target).
 
+### Iteration 6 (after eval of resume_6 @4250 → @5000)
+
+resume_6 (head_pivot 2.0, `head_action_l2` −0.8, gentle anneal) started well at
+@4250 (recenter **96.9%**) then **degraded monotonically** as the élan annealed:
+
+| metric | @4250 | @4500 | @4750 | @5000 |
+|---|---|---|---|---|
+| crown latch | 70.5% | 68.8% | 57.1% | **56.7%** |
+| head recenter (≤45°) | 96.9% | 68.3% | 81.7% | **37.9%** |
+| head_pitch | 40.5° | 44.0° | 42.8° | **45.8°** |
+| head-whip | 23.7% | 10.3% | 12.1% | 13.4% |
+| verdict | 44.6% | 35.7% | 35.3% | **11.2%** |
+
+At iter 5000 (élan 0.12) the recenter became the dominant failure: 72/127 latched
+episodes (56.7%) fail `head_level`. `head_pitch` crossed 45° and −0.8 cannot pull
+it back. The crown also never recovered (~57%). Waiting/more anneal time does NOT
+help — it made every metric worse; the cliff run already showed the crown keeps
+falling after the anneal completes (64.3% → 42.4%). The root deficit is momentum:
+`diag/launch` ≈ 0.010 (legs dead) vs dev's 1.72× body-weight push at peak ω 4.5.
+
+- **Fix (`wonderduck_roulade_env_cfg.py`):**
+  1. `roulade_head_action_l2` **−0.8 → −1.5** — roughly double the post-roll
+     recenter to drag `head_pitch` back under 40° as momentum drains.
+  2. `roulade_head_pivot` **2.0 → 2.5** — recover the crown (3.0 held 78.1% but
+     over-tucked; 2.5 is the middle), with −1.5 recenter holding the post-roll
+     head level.
+  3. Keep the gentle élan anneal and the whip tax.
+- **Resume from `model_3250.pt`**; re-eval ~4250 / ~5500 / ~7000.
+- **Expected:** recenter ~85–90% (head_pitch < 40°), crown ~65–70%.
+- **Caveat:** crown likely still short of 85% — the deeper lever is the **launch**
+  (leg power), not another head_pivot bump. Watch `diag/launch` and peak ω.
+
