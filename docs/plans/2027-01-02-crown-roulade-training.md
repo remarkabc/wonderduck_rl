@@ -208,3 +208,39 @@ roll dynamics drifted.
 - Head recenter: leave for last; if the head settles ~30-40° braced, loosen
   `HEAD_LEVEL_MAX_DEG` 25°→~35° (HOME neck_pitch is 23.6°, so 25° leaves 1.4°).
 
+### Iteration 4 (after eval of model_3250/4250/5000, resume_4)
+
+First non-zero verdict appeared at **model_3250**: CROWN_ROULADE 66.5%,
+crown latch 94.6%, head recenter 98.2%, head-whip 26.8%, peak ω 5.41. (Also
+raised `HEAD_LEVEL_MAX_DEG` 25°→45° here: the only failing axis was `head_pitch`
+at ≈38° = a legitimate forward brace, not a thrown-back head.)
+
+Then the **élan anneal at iter 4000** (the only curriculum change between 3250
+and 4250) crashed the crown:
+
+| model | crown latch | head-whip | head recenter | peak ω | CROWN_ROULADE |
+|---|---|---|---|---|---|
+| 3250 (élan full) | 94.6% | 26.8% | 98.2% | 5.41 | 66.5% |
+| 4250 (élan cut ~4×) | 64.3% | 10.3% | 12.9% | 5.27 | 4.0% |
+| 5000 | 42.4% | 7.6% | 52.2% | 5.35 | 13.4% |
+
+Diagnosis: **crown drift, not a transient.** The whip (7.6%) and head recenter
+(52.2%) both recovered, but the crown latch fell monotonically (94.6→64.3→42.4)
+to a stable **forehead-first** local optimum — `no crown contact` grew 35.7%→57.6%.
+The 2.0 `roulade_head_pivot` anchor + crown-gated landing annuity is not enough
+to keep the crown once the élan (momentum bootstrap) is cut; `roulade_progress`
+(8.0) + `roulade_launch` (4.0) pay for an easy face-first roll.
+
+- **Fix (config, `wonderduck_roulade_env_cfg.py`):**
+  1. `roulade_head_pivot` weight **2.0→3.0** — deeper crown-tuck gradient
+     (`top = 0.3 + 0.7·head_top_down`); rate-gated (`rate_norm 1.0`) so it cannot
+     pay for a violent whip.
+  2. **Gentler élan anneal** — smooth the single 4000 cliff into 3 steps
+     (4000→0.18/1.0, 5000→0.12/0.7, 6000→0.06/0.3, 7000→0/0). Zero-élan timing
+     unchanged (7000).
+- **Resume from `resume_4/model_3250.pt`** (last good-crown checkpoint, whip tax
+  already in place). Resuming re-inherits its 26.8% whip; the (now gentler) anneal
+  should re-resolve it while the crown survives.
+- **Validation:** re-eval at ~4500, ~5500, ~7000 — crown latch ≥85% through the
+  anneal while head-whip keeps falling toward <5%.
+

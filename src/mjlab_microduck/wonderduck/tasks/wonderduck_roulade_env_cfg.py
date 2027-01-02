@@ -239,7 +239,11 @@ def make_roulade_config(*, play=False):
     )
 
     # 5. Wonderduck standing height + head-pivot retune on the kept terms.
-    cfg.rewards["roulade_head_pivot"].weight = 2.0
+    # Iteration 4: crown anchor 2.0 -> 3.0. The élan anneal (iter 4000) showed
+    # the 2.0 anchor was too weak to keep the crown against the easier
+    # forehead-first roll; the rate gate (rate_norm 1.0) means this cannot pay
+    # for a violent whip. See docs/plans/2027-01-02-crown-roulade-training.md.
+    cfg.rewards["roulade_head_pivot"].weight = 3.0
     cfg.rewards["roulade_head_pivot"].params["rate_norm"] = 1.0
     cfg.rewards["roulade_head_pivot"].params["angle_lo"] = math.radians(15.0)
     cfg.rewards["roulade_stand_tax"].params["target_height"] = z
@@ -294,7 +298,14 @@ def make_roulade_config(*, play=False):
             "event_name": "set_roulade_state",
             "param_stages": [
                 {"step": 0,         "params": {"forward_vel_range": (0.0, 0.25), "standing_omega_range": (0.0, 1.5)}},
-                {"step": 4000 * 24, "params": {"forward_vel_range": (0.0, 0.08), "standing_omega_range": (0.0, 0.4)}},
+                # Iteration 4: smooth the 4000->7000 cut (was one 4x drop at
+                # 4000) into 3 steps. The single cliff crashed the crown latch
+                # 94.6%->42.4% as the policy settled into a forehead-first roll;
+                # a gentler ramp lets the crown entry re-adapt. Zero-élan timing
+                # is unchanged (7000).
+                {"step": 4000 * 24, "params": {"forward_vel_range": (0.0, 0.18), "standing_omega_range": (0.0, 1.0)}},
+                {"step": 5000 * 24, "params": {"forward_vel_range": (0.0, 0.12), "standing_omega_range": (0.0, 0.7)}},
+                {"step": 6000 * 24, "params": {"forward_vel_range": (0.0, 0.06), "standing_omega_range": (0.0, 0.3)}},
                 {"step": 7000 * 24, "params": {"forward_vel_range": (0.0, 0.0),  "standing_omega_range": (0.0, 0.0)}},
             ],
         },
