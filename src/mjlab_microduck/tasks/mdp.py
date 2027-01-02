@@ -8049,6 +8049,39 @@ def roulade_head_action_l2(
     return cost * gate
 
 
+def roulade_head_flail(
+    env: ManagerBasedRlEnv,
+    deadband: float = 0.1,
+    joint_indices: tuple = (7, 8),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Pre-latch penalty on the head_yaw/head_roll ACTION magnitude (the whip).
+
+    The forward roll's actual motor in the whip solution is the head_roll flail
+    (dof_limit_hits_head_roll spikes while the legs contribute nothing). This
+    prices that flail directly: limit-normalised |action| on the yaw/roll pair
+    (servo indices 7, 8), gated to the PRE-LATCH phase (1 - head_latch) so the
+    flip's command is taxed until the crown is actually planted. The pitch pair
+    (5, 6) is the chin-tuck that PRESENTS the crown, so it is deliberately NOT
+    included. Mid-roll spawns (latch preset True) are untaxed. Positive
+    quantity; use a NEGATIVE weight.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    actions = env.action_manager.action
+    if actions.shape[1] < 9:
+        return torch.zeros(env.num_envs, device=env.device)
+    ids = _servo_joint_ids(env, asset)
+    lim = asset.data.joint_pos_limits[:, ids]  # (N, n_servo, 2)
+    j = list(joint_indices)  # servo indices; default (7, 8) = head_yaw, head_roll
+    half = (lim[:, j, 1] - lim[:, j, 0]) / 2.0  # (N, len(j))
+    norm = actions[:, j].abs() / half.clamp(min=1e-3)
+    excess = torch.clamp(norm - deadband, min=0.0)
+    cost = excess.sum(dim=-1)
+    pre_latch = 1.0 - env._roulade_head_latch.float()
+    return cost * pre_latch
+
+
 # ── Compact roulade diag metrics (cfg.metrics -> Episode_Metrics/diag/*) ──────
 # Measurement-only. Per-env (B,) tensors; MetricsManager reduces them.
 
