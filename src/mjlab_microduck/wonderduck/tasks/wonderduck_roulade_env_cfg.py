@@ -179,8 +179,8 @@ def make_roulade_config(*, play=False):
             "tol": 1.5,
             "window_lo": math.radians(10.0),
             "window_hi": math.radians(300.0),
-            "omega_whip": 4.5,
-            "whip_weight": 1.5,
+            "omega_whip": 5.0,
+            "whip_weight": 0.5,
         },
     )
     cfg.rewards["roulade_launch"] = RewardTermCfg(
@@ -189,7 +189,7 @@ def make_roulade_config(*, play=False):
         params={
             "feet_sensor_name": "feet_ground_contact",
             "angle_lo": 0.0,
-            "angle_hi": math.radians(75.0),
+            "angle_hi": math.radians(60.0),
             "force_span": 1.0,
             "vz_scale": 0.25,
             "windup_omega": 2.0,
@@ -210,12 +210,19 @@ def make_roulade_config(*, play=False):
         weight=-0.5,
         params={"deadband": 0.1, "joint_indices": _NECK_JOINTS},
     )
-    # De-whip: price the head_yaw/head_roll flail (the whip motor) PRE-latch,
-    # leaving the chin-tuck (pitch pair) free to present the crown.
-    cfg.rewards["roulade_head_flail"] = RewardTermCfg(
-        func=microduck_mdp.roulade_head_flail,
-        weight=-0.5,
-        params={"deadband": 0.1, "joint_indices": (7, 8)},
+    # Feet-off kick (ported from dev's final stack): reward lifting the feet
+    # while the head is planted and rotating forward (60-180°), clearing the
+    # head+feet tripod so the body pivots over the crown.
+    cfg.rewards["roulade_feet_off"] = RewardTermCfg(
+        func=microduck_mdp.roulade_feet_off,
+        weight=1.5,
+        params={
+            "feet_sensor_name": "feet_ground_contact_all",
+            "head_sensor_name": "head_ground_contact",
+            "angle_lo": math.radians(60.0),
+            "angle_hi": math.radians(180.0),
+            "rate_norm": 1.0,
+        },
     )
     cfg.rewards["neck_action_rate_l2"] = RewardTermCfg(
         func=microduck_mdp.neck_action_rate_l2, weight=-0.5

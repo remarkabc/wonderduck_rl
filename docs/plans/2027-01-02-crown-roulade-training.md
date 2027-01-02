@@ -56,8 +56,9 @@ head_roll whip**, deployable from a true standstill.
 |---|---|---|---|
 | `roulade_progress` | keep | 8.0 | one progress signal |
 | `roulade_head_pivot` | keep | 2.0 | pivot over crown + chin tuck |
-| `roulade_launch` | feet_launch + launch_vz + countermovement | 2.5 | leg push × upward vz + pre-load |
-| `roulade_tumble_speed` | pitch_track + overspeed | 1.0 | speed band ~4.5 + whip tax |
+| `roulade_launch` | feet_launch + launch_vz + countermovement | 4.0 | leg push × upward vz + pre-load (window 0–60°) |
+| `roulade_tumble_speed` | pitch_track + overspeed | 1.0 | speed band ~4.5 + whip tax (ω_whip 5.0, whip 0.5) |
+| `roulade_feet_off` | (port from dev) | 1.5 | kick feet off the floor while head planted (60–180°) |
 | `roulade_landing` | landing_composite + upright_after_roll + height_after_roll + landing_sharp | 6.0 | completion-gated broad reach + sharp finish |
 | `roulade_stand_tax` | keep | 5.0 | negative crumple basin |
 | `roulade_rise_velocity` | keep | 0.75 | exit-rise bootstrap |
@@ -142,4 +143,29 @@ plus `diag/` equivalents.
 1. Port onto `roulade` as a clean consolidation, reviewing each cherry-picked
    change → yes.
 2. Rename diag metrics to the compact set → yes.
+
+## Retune Log
+
+### Iteration 1 (correction after eval of model_1500, matching dev's final recipe)
+The eval of `model_1500` (standing, 224 eps) confirmed the head-whip: 0/224
+crown_roulade, 98% full roll, peak ω 6.13 / max 8.21, `diag/launch` ≈ 0
+(mean 0.0017, max 0.0036 — legs numerically dead), latch 36%.
+
+Cross-checked the `dev` branch retune history (retunes 1–4) and corrected the
+consolidated stack to dev's *final* values (not an over-tightened version):
+
+| Change | From | To | Why (dev evidence) |
+|---|---|---|---|
+| `roulade_tumble_speed` ω_whip | 4.5 | **5.0** | dev retune 4 raised overspeed 4.0→5.0 (4.0 stalled the apex) |
+| `roulade_tumble_speed` whip_weight | 1.5 | **0.5** | dev overspeed weight was −0.5 |
+| `roulade_launch` angle_hi | 75° | **60°** | dev launch window is 0–60° (feet dangle after head plant) |
+| `roulade_feet_off` | (dropped) | **added, 1.5** | dev's kick term; consolidation had dropped it |
+| `roulade_head_flail` | added | **removed** | redundant with `head_action_l2 (5,6,7,8)` + `neck_action_rate_l2`; targeted wrong joints (dev: whip migrates to pitch) |
+
+Notes:
+- dev's shipped result was a *controlled* roll (peak ω ~4.5, feet push 1.72×
+  weight, feet-off kick), not a fully leg-driven one (countermovement ~0,
+  feet_launch 0.04) — judge on peak ω ≤ 5.5 + crown latch, not on leg dominance.
+- `roulade_feet_off` ported into `mdp.py` (dev's exact formula) and wired in the
+  wonderduck cfg (sensors `feet_ground_contact_all` / `head_ground_contact`).
 
