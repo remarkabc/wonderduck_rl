@@ -169,3 +169,22 @@ Notes:
 - `roulade_feet_off` ported into `mdp.py` (dev's exact formula) and wired in the
   wonderduck cfg (sensors `feet_ground_contact_all` / `head_ground_contact`).
 
+### Iteration 2 (after eval of model_2000 / resume_1)
+Eval: crown latch **36% → 99.1%** (the `feet_off` kick + corrected stack fixed
+crown presentation). Remaining: head-whip 74% (peak ω 6.06 mean, **11.72 max**),
+head recenter 25% (`head_level=N` ~all 224), and a MuJoCo **broadphase overflow**
+(`nconmax` 36 / `naconmax` 1150).
+
+- Root cause of the overflow: the Wonderduck roulade inherited the microduck
+  base `nconmax=35`, but the full-contact robot (70 geoms + ground contacts)
+  overflows when head+body+legs touch during the roll → dropped contacts →
+  unstable whip. Fix: `cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 200)` in
+  `make_roulade_config` (velocity/velstand budget).
+- Head-whip + head recenter: the reward stack now matches dev's final recipe
+  exactly (`whip = 0.5·(ω−5.0)²`, `head_action_l2 (5,6,7,8) −0.5`,
+  `neck_action_rate_l2 −0.5`); those behaviors emerged at dev iter 9750–10500
+  from a converged base, so at iter 2000 they need more training, not new
+  rewards (don't perturb the now-good crown latch).
+- Conditional fallbacks at ~iter 4000–5000 if still failing: whip `omega_whip`
+  5.0→4.5; head recenter `head_action_l2` −0.5→−0.8.
+

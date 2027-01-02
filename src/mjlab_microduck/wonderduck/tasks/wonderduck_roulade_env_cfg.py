@@ -96,6 +96,12 @@ def make_roulade_config(*, play=False):
     cfg.scene.entities = {"robot": robot}
     configure_calibration(cfg, parameters, "official")  # DELAY_STEPS["official"] = (3, 6)
 
+    # 1b. Contact budget. The full-contact robot (70 collision geoms) plus the
+    #     added ground contacts overflows the inherited microduck nconmax=35
+    #     when the head, body and legs all touch during the roll (dropped
+    #     contacts -> unstable whip). Use the velocity/velstand budget of 200.
+    cfg.sim.nconmax = max(cfg.sim.nconmax or 0, 200)
+
     # 2. Head-ground pivot -> wonderduck head geoms (sensor name load-bearing).
     head_sensor = ContactSensorCfg(
         name="head_ground_contact",
