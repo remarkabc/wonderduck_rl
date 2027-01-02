@@ -7197,6 +7197,11 @@ _HEAD_TOP_DOWN_MIN = 0.3
 _FLAT_FULL = 0.5    # |lateral_axis_z| = sin(30°): full credit below
 _FLAT_ZERO = 0.866  # sin(60°): zero credit above
 
+# Rotation threshold (rad) used by the gate-step telemetry below. The reward
+# gate terms take their own gate_lo/gate_hi params; this is only for the
+# measurement-only "when did the frontier cross 260°" counter.
+_ROULADE_GATE_LO = math.radians(260.0)
+
 
 def _lateral_axis_z(quat: torch.Tensor) -> torch.Tensor:
     """World-z component of the body's lateral (y) axis. 0 = flat/sagittal."""
@@ -7204,13 +7209,20 @@ def _lateral_axis_z(quat: torch.Tensor) -> torch.Tensor:
 
 
 def _head_top_down(env: ManagerBasedRlEnv, asset: Entity) -> torch.Tensor:
-    """True where the head-top axis points at the floor (dot with -z > min)."""
+    """True where the head-top axis points at the floor (dot with -z > min).
+
+    The head body / axis default to microduck's ``jaw_soft`` / ``_HEAD_TOP_AXIS``;
+    a task can override them (wonderduck: ``head_roll`` / WONDERDUCK_HEAD_TOP_AXIS)
+    via a startup event that sets ``env._roulade_head_body`` and
+    ``env._roulade_head_axis`` (see the wonderduck roulade cfg).
+    """
     if not hasattr(env, "_roulade_head_body_id"):
-        ids, _ = asset.find_bodies("jaw_soft")
+        head_body = getattr(env, "_roulade_head_body", "jaw_soft")  # microduck default
+        ids, _ = asset.find_bodies(head_body)
         env._roulade_head_body_id = ids[0]
     q = asset.data.body_link_quat_w[:, env._roulade_head_body_id]
     w, x, y, z = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
-    a, b, c = _HEAD_TOP_AXIS
+    a, b, c = getattr(env, "_roulade_head_axis", _HEAD_TOP_AXIS)  # microduck default
     # z-component of R(q) @ axis_local
     axis_world_z = (
         2.0 * (x * z - w * y) * a + 2.0 * (y * z + w * x) * b + (1.0 - 2.0 * (x * x + y * y)) * c
@@ -7227,11 +7239,24 @@ def _sensor_any_contact(env: ManagerBasedRlEnv, name: str) -> torch.Tensor | Non
 
 def _roulade_state(env: ManagerBasedRlEnv) -> tuple:
     if not hasattr(env, "_roulade_accum"):
-        z = torch.zeros(env.num_envs, device=env.device)
+        zn = env.num_envs
+        z = torch.zeros(zn, device=env.device)
         env._roulade_accum = z.clone()
         env._roulade_max = z.clone()
         env._roulade_paid = z.clone()
-        env._roulade_head_latch = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        env._roulade_head_latch = torch.zeros(zn, dtype=torch.bool, device=env.device)
+        # Measurement-only state (no reward effect) — read by the compact
+        # diag/* metrics (cfg.metrics) and the eval script.
+        env._roulade_min_accum = z.clone()
+        env._roulade_peak_abs_omega = z.clone()
+        env._roulade_omega_at_head = torch.full((zn,), -1.0, device=env.device)
+        env._roulade_gate_step = torch.full((zn,), -1, dtype=torch.long, device=env.device)
+        # Width follows the startup-set diag groups when present (wonderduck
+        # sets the 4 neck joints), else the 4-group default.
+        _n_dof_groups = len(getattr(env, "_roulade_dof_groups", ()) or ()) or 4
+        env._roulade_dof_hits = torch.zeros(
+            (zn, _n_dof_groups), dtype=torch.long, device=env.device
+        )
         env._roulade_last_update_step = -1
     return env._roulade_accum, env._roulade_max, env._roulade_paid
 
@@ -7250,12 +7275,19 @@ def _update_roulade_accum(env: ManagerBasedRlEnv, asset: Entity) -> None:
     Also latches env._roulade_head_latch when the head touches the ground
     while accum is inside the first-quadrant window — the landing annuity
     requires this, making "over the head" a hard requirement of the task.
+
+    Also maintains the measurement-only diagnostic state (no reward effect):
+    min accumulator (countermovement depth), peak |ω|, gate step, ω at the
+    crown latch, and per-group joint-limit hit counts (neck flail).
     """
     _roulade_state(env)
     step = int(env.common_step_counter)
     if step != env._roulade_last_update_step:
-        omega_fwd = _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1]
-        delta = torch.nan_to_num(omega_fwd, nan=0.0) * env.step_dt
+        omega_fwd = torch.nan_to_num(
+            _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+        )
+        accum_prev = env._roulade_accum
+        delta = omega_fwd * env.step_dt
         supported = _sensor_any_contact(env, _ROULADE_SUPPORT_SENSOR)
         if supported is not None:
             delta = delta * supported.float()
@@ -7263,19 +7295,51 @@ def _update_roulade_accum(env: ManagerBasedRlEnv, asset: Entity) -> None:
         y_z = torch.nan_to_num(_lateral_axis_z(asset.data.root_link_quat_w), nan=1.0).abs()
         t = torch.clamp((_FLAT_ZERO - y_z) / (_FLAT_ZERO - _FLAT_FULL), 0.0, 1.0)
         delta = delta * (t * t * (3.0 - 2.0 * t))
-        env._roulade_accum = env._roulade_accum + delta
+        env._roulade_accum = accum_prev + delta
         env._roulade_max = torch.maximum(env._roulade_max, env._roulade_accum)
+
+        # --- Measurement-only state (no reward effect) ----------------------
+        env._roulade_min_accum = torch.minimum(env._roulade_min_accum, env._roulade_accum)
+        env._roulade_peak_abs_omega = torch.maximum(
+            env._roulade_peak_abs_omega, omega_fwd.abs()
+        )
+        newly_gated = (env._roulade_max >= _ROULADE_GATE_LO) & (env._roulade_gate_step < 0)
+        env._roulade_gate_step = torch.where(
+            newly_gated,
+            env.episode_length_buf.to(env._roulade_gate_step.dtype),
+            env._roulade_gate_step,
+        )
 
         head_contact = _sensor_any_contact(env, _ROULADE_HEAD_SENSOR)
         if head_contact is not None:
             in_window = (env._roulade_accum > _HEAD_LATCH_LO) & (
                 env._roulade_accum < _HEAD_LATCH_HI
             )
+            latch_prev = env._roulade_head_latch
             # Run-5: contact must be with the FLAT TOP of the head (top axis
             # pointing at the floor) — face/side shell contacts don't latch.
-            env._roulade_head_latch = env._roulade_head_latch | (
+            env._roulade_head_latch = latch_prev | (
                 head_contact & in_window & _head_top_down(env, asset)
             )
+            newly_latched = env._roulade_head_latch & ~latch_prev
+            if bool(newly_latched.any()):
+                env._roulade_omega_at_head = torch.where(
+                    newly_latched, omega_fwd, env._roulade_omega_at_head
+                )
+
+        # Per-group joint-limit hit counts (neck joints — the head-flail source).
+        groups = getattr(env, "_roulade_dof_groups", None)
+        if groups is not None:
+            servo_ids = torch.tensor(
+                _servo_joint_ids(env, asset), device=env.device, dtype=torch.long
+            )
+            q = asset.data.joint_pos[:, servo_ids]
+            lim = asset.data.joint_pos_limits[:, servo_ids]
+            eps = 0.02
+            at_limit = (q <= lim[..., 0] + eps) | (q >= lim[..., 1] - eps)
+            for gi, gidx in enumerate(groups.values()):
+                hits = at_limit[:, list(gidx)].sum(dim=1).to(env._roulade_dof_hits.dtype)
+                env._roulade_dof_hits[:, gi] += hits
         env._roulade_last_update_step = step
 
 
@@ -7311,6 +7375,7 @@ def reset_roulade_state(
     standing_z_max: float = 0.12,
     standing_tilt_max: float = 0.0,
     forward_vel_range: tuple = (0.0, 0.0),
+    standing_omega_range: tuple = (0.0, 0.0),
     midroll_pitch_min: float = math.radians(50.0),
     midroll_pitch_max: float = math.radians(185.0),
     midroll_z_min: float = 0.05,
@@ -7326,7 +7391,10 @@ def reset_roulade_state(
     HOME joints (left from reset_robot_joints), z in [standing_z_min, _max].
     ``forward_vel_range`` is the élan hook: a per-env forward base velocity
     (body x, mapped to world through the spawn yaw) sampled uniformly — 0 for
-    a standstill roll, widen it later to train rolls out of a walk.
+    a standstill roll, widen it later to train rolls out of a walk. The
+    companion ``standing_omega_range`` adds a forward pitch angular momentum
+    (body +y) to standing spawns — the rotational élan that breaks the
+    head-down tripod when a standstill roll-over is too costly to discover.
 
     Mid-roll bucket: pitched ``midroll_pitch_min..max`` into the roll (90° =
     on the head, 180° = on the back), random yaw, legs lerped HOME→tuck by a
@@ -7396,6 +7464,20 @@ def reset_roulade_state(
         cols = torch.tensor([7 + j for j in servo_ids], device=env.device, dtype=torch.long)
         noise = torch.randn(len(mid_env_ids), len(cols), device=env.device) * joint_noise_std
         env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)] += noise
+    if len(mid_env_ids) > 0:
+        # Keep the spawn qpos inside the mechanical range: the tuck (knee ±1.25)
+        # plus noise (std 0.08) can exceed the hard stops (wonderduck knee
+        # ±1.2915), injecting limit impulses at birth and inflating the
+        # dof_limit_hits diagnostics.
+        joint_ids = torch.as_tensor(servo_ids, device=env.device, dtype=torch.long)
+        cols = 7 + joint_ids
+        sub = env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)]
+        lim = asset.data.joint_pos_limits[
+            mid_env_ids.unsqueeze(1), joint_ids.unsqueeze(0)
+        ]
+        env.sim.data.qpos[mid_env_ids.unsqueeze(1), cols.unsqueeze(0)] = torch.clamp(
+            sub, min=lim[..., 0], max=lim[..., 1]
+        )
 
     # Mid-roll forward angular momentum: rotation about body +y. MuJoCo free
     # joint qvel[3:6] is the angular velocity in the BODY frame, so [0, ω, 0]
@@ -7422,6 +7504,17 @@ def reset_roulade_state(
         env.sim.data.qvel[stand_env_ids, 0] = vx * torch.cos(yaw_s)
         env.sim.data.qvel[stand_env_ids, 1] = vx * torch.sin(yaw_s)
 
+    # Élan hook (angular): forward pitch momentum for STANDING spawns, same
+    # body +y axis as the mid-roll bucket. (0, 0) = disabled. Gives a standing
+    # start the rotation it cannot build from rest against a heavy head.
+    if len(stand_env_ids) > 0 and standing_omega_range[1] > 0.0:
+        omega_s = (
+            torch.rand(len(stand_env_ids), device=env.device)
+            * (standing_omega_range[1] - standing_omega_range[0])
+            + standing_omega_range[0]
+        )
+        env.sim.data.qvel[stand_env_ids, 4] = _ROULADE_FWD_SIGN * omega_s
+
     # Progress accounting: standing starts at 0, mid-roll at the spawn pitch.
     spawn_angle = torch.where(is_mid, mid_pitch, torch.zeros_like(mid_pitch))
     accum[env_ids] = spawn_angle
@@ -7432,6 +7525,12 @@ def reset_roulade_state(
     # never had the chance to earn would keep their landing gate shut forever).
     # Standing spawns must earn it by actually rolling over the head.
     env._roulade_head_latch[env_ids] = is_mid
+    # Measurement-only state resets with the episode.
+    env._roulade_min_accum[env_ids] = spawn_angle
+    env._roulade_peak_abs_omega[env_ids] = 0.0
+    env._roulade_omega_at_head[env_ids] = -1.0
+    env._roulade_gate_step[env_ids] = -1
+    env._roulade_dof_hits[env_ids] = 0
 
 
 def roulade_progress(
@@ -7705,3 +7804,296 @@ def roulade_lateral_velocity_penalty(
     """Body-frame lateral (y) linear velocity² — keeps the roll straight."""
     asset: Entity = env.scene[asset_cfg.name]
     return torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+
+
+# ── Consolidated wonderduck roulade stack ────────────────────────────────────
+# Compact replacements for the sprawl of retune terms: one term per "message"
+# (legs launch, tumble speed band, landing annuity, sagittal plane). Each is a
+# weighted sum of the old additive sub-signals, normalised so the external
+# weight is the per-step magnitude. Defaults match the old terms, and microduck's
+# cfg never references these names, so it is unaffected.
+
+
+def roulade_launch(
+    env: ManagerBasedRlEnv,
+    feet_sensor_name: str = "feet_ground_contact",
+    angle_lo: float = 0.0,
+    angle_hi: float = math.radians(60.0),
+    force_span: float = 1.0,
+    gravity: float = 9.81,
+    vz_scale: float = 0.25,
+    windup_omega: float = 2.0,
+    windup_frontier: float = math.radians(20.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """CONSOLIDATED leg-launch signal (feet_launch + launch_vz + countermovement).
+
+    One term for the whole "momentum from the legs" message, so the momentum
+    source is a single knob instead of three:
+
+        launch = window(accum in [angle_lo, angle_hi]) * feet_planted
+                 * (1.5 * push + 2.0 * vz)
+        windup = (max_accum < windup_frontier) * 1.0 * clamp(-omega_fwd/windup_omega, 0, 1)
+
+    * push   = clamp((F_feet - m*g) / (force_span * m*g), 0, 1)  (the feet PUSH
+      above body weight — the leg extension that GENERATES the rotation)
+    * vz     = clamp(vz / vz_scale, 0, 1)  (the upward CoM leap while planted)
+    * windup = the backward pre-load (countermovement) before the frontier moves.
+
+    Normalised by the 4.5 total of the replaced weights so the return is in
+    [0, 1] and the external weight sets the per-step magnitude. Anti-farm:
+    standing pays ~0 (F ~= mg, vz ~= 0); feet-off ~0; the launch window closes at
+    ``angle_hi`` so the tumble itself is never paid; the windup gate closes once
+    the frontier passes ``windup_frontier``.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, max_accum, _ = _roulade_state(env)
+
+    in_launch = ((accum > angle_lo) & (accum < angle_hi)).float()
+    feet_planted = _sensor_any_contact(env, feet_sensor_name)
+    if feet_planted is None:
+        return torch.zeros(env.num_envs, device=env.device)
+
+    sensor = env.scene.sensors[feet_sensor_name]
+    forces = torch.nan_to_num(sensor.data.force, nan=0.0)  # (N, K, 3)
+    force_mag = torch.norm(forces.sum(dim=1), dim=1)
+    weight = env.sim.model.body_mass.sum(dim=1) * gravity
+    denom = (force_span * weight).clamp(min=1e-3)
+    push = torch.clamp((force_mag - weight) / denom, 0.0, 1.0)
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+    vz_term = torch.clamp(vz / vz_scale, 0.0, 1.0) * feet_planted.float()
+
+    launch = in_launch * feet_planted.float() * (1.5 * push + 2.0 * vz_term)
+    omega_fwd = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    back = torch.clamp(-omega_fwd / max(windup_omega, 1e-6), 0.0, 1.0)
+    windup = (max_accum < windup_frontier).float() * back
+    return torch.clamp((launch + windup) / 4.5, 0.0, 1.0)
+
+
+def roulade_tumble_speed(
+    env: ManagerBasedRlEnv,
+    target_omega: float = 4.5,
+    tol: float = 1.5,
+    window_lo: float = math.radians(10.0),
+    window_hi: float = math.radians(300.0),
+    omega_whip: float = 5.5,
+    whip_weight: float = 0.5,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """CONSOLIDATED tumble-speed band (pitch_track + overspeed).
+
+    Positive part: a linear ramp below ``target_omega`` and a Gaussian decay
+    above it, gated to the forward-roll window. Negative part: a quadratic whip
+    tax above ``omega_whip`` over the whole episode. Returns
+    ``band - whip_weight * whip`` — use a POSITIVE weight.
+
+    The linear ramp keeps the gradient alive at the head-down stall (a Gaussian
+    alone has ~1e-4 slope at ω=0); the whip tax makes a violent whip strictly
+    WORSE than a controlled ~4.5 rad/s tumble.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    in_window = ((accum > window_lo) & (accum < window_hi)).float()
+    below = torch.clamp(omega / target_omega, 0.0, 1.0)
+    above = torch.exp(-((omega - target_omega) / tol) ** 2)
+    band = in_window * torch.where(omega <= target_omega, below, above)
+    whip = torch.clamp(omega.abs() - omega_whip, min=0.0).pow(2)
+    return band - whip_weight * whip
+
+
+def roulade_landing(
+    env: ManagerBasedRlEnv,
+    target_height: float,
+    joint_indices: list,
+    height_std: float = 0.04,
+    upright_std: float = 0.40,
+    pose_std: float = 0.40,
+    gate_lo: float = math.radians(260.0),
+    gate_hi: float = math.radians(330.0),
+    sharp_height_std: float = 0.015,
+    sharp_upright_std: float = 0.3,
+    target_overrides: Optional[dict] = None,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """CONSOLIDATED completion-gated standing annuity.
+
+    Replaces landing_composite + upright_after_roll + height_after_roll +
+    landing_sharp with one term ``gate * (broad reach + sharp finish)``:
+
+        broad = standing_composite_score(...)            (height*upright*pose)
+        reach = clamp(cos_tilt, 0) + exp(-((z-target)/height_std)^2)  (bootstrap)
+        sharp = exp(-tilt_sq/sharp_upright_std^2) * exp(-((z-target)/sharp_height_std)^2)
+
+    Weighted by the original mix (4.0 / 1.5 / 1.0 / 2.0, total 8.5) and
+    normalised to [0, 1] so the external weight is the per-step magnitude. The
+    gate requires the head latch (require_head=True), so the standing spawn
+    cannot farm it.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+
+    broad = standing_composite_score(
+        env,
+        target_height=target_height,
+        height_std=height_std,
+        upright_std=upright_std,
+        pose_std=pose_std,
+        joint_indices=list(joint_indices),
+        target_overrides=target_overrides,
+        asset_cfg=asset_cfg,
+    )
+    quat = asset.data.root_link_quat_w
+    tilt_sq = 2.0 * (quat[:, 1].pow(2) + quat[:, 2].pow(2))
+    upright_lin = torch.clamp(1.0 - tilt_sq, min=0.0)
+    z = torch.nan_to_num(
+        asset.data.root_link_pos_w[:, 2] - env.scene.terrain.env_origins[:, 2], nan=0.0
+    )
+    height_broad = torch.exp(-((z - target_height) / height_std) ** 2)
+    upright_sharp = torch.exp(-tilt_sq / (sharp_upright_std * sharp_upright_std))
+    height_sharp = torch.exp(-((z - target_height) / sharp_height_std) ** 2)
+    sharp = upright_sharp * height_sharp
+
+    total = (4.0 * broad + 1.5 * upright_lin + 1.0 * height_broad + 2.0 * sharp) / 8.5
+    return gate * total
+
+
+def roulade_plane(
+    env: ManagerBasedRlEnv,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    flatness_w: float = 0.5,
+    lateral_vel_w: float = 0.5,
+    sagittal_w: float = 0.1,
+) -> torch.Tensor:
+    """CONSOLIDATED stay-in-the-sagittal-plane cost (sagittal + lateral_vel + flatness).
+
+    Returns ``(flatness_w*lateral_axis_z^2 + lateral_vel_w*vy_b^2 +
+    sagittal_w*(omega_x^2 + omega_z^2)) / (flatness_w + lateral_vel_w +
+    sagittal_w)`` — a positive quantity; use a NEGATIVE weight. Zero for a pure
+    forward pitch; grows toward a shoulder roll or sideways drift.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    flat = torch.nan_to_num(_lateral_axis_z(asset.data.root_link_quat_w), nan=0.0).pow(2)
+    omega_b = asset.data.root_link_ang_vel_b
+    sag = torch.nan_to_num(omega_b[:, 0].pow(2) + omega_b[:, 2].pow(2), nan=0.0)
+    lat = torch.nan_to_num(asset.data.root_link_lin_vel_b[:, 1].pow(2), nan=0.0)
+    wsum = max(flatness_w + lateral_vel_w + sagittal_w, 1e-6)
+    return (flatness_w * flat + lateral_vel_w * lat + sagittal_w * sag) / wsum
+
+
+def roulade_stall_tax(
+    env: ManagerBasedRlEnv,
+    angle_lo: float = math.radians(50.0),
+    angle_hi: float = math.radians(140.0),
+    omega_zero: float = 0.5,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Positive cost (use a NEGATIVE weight) for camping head-down with ω≈0.
+
+    Anti-stall negative basin: in the 50-140 deg tripod the forward rate is
+    ~0, so the rate-gated shaping pays nothing and the landing/stand terms
+    (gated past 260 deg) are closed — the basin was free. Charges while the
+    CURRENT angle is in the window AND ω is below ``omega_zero``. Zero for a
+    healthy roll and zero outside the window, so the roll itself is never taxed.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    accum, _, _ = _roulade_state(env)
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    )
+    in_window = ((accum > angle_lo) & (accum < angle_hi)).float()
+    slow = torch.clamp(1.0 - omega / omega_zero, 0.0, 1.0)
+    return in_window * slow
+
+
+def roulade_head_action_l2(
+    env: ManagerBasedRlEnv,
+    deadband: float = 0.1,
+    joint_indices: tuple = (5, 6, 7, 8),
+    gate_lo: float = math.radians(260.0),
+    gate_hi: float = math.radians(330.0),
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Post-roll penalty on the neck/head ACTION magnitude (offsets from HOME).
+
+    Prices the COMMAND (not the position — the flail is commanded past the
+    joint stop, so a position penalty saturates). LIMIT-NORMALISED + LINEAR:
+    each neck joint's action is divided by its own half-range (1.0 = fully
+    pegged) and a linear relu above ``deadband`` keeps a constant gradient down
+    to neutral. Gated to the POST-ROLL phase (require_head=True) so the head
+    whip stays free during the flip and is taxed only once the roll completes,
+    recentering the head (front/level) without pinning it to HOME.
+    """
+    asset: Entity = env.scene[asset_cfg.name]
+    _update_roulade_accum(env, asset)
+    actions = env.action_manager.action
+    if actions.shape[1] < 9:
+        return torch.zeros(env.num_envs, device=env.device)
+    ids = _servo_joint_ids(env, asset)
+    lim = asset.data.joint_pos_limits[:, ids]  # (N, n_servo, 2)
+    j = list(joint_indices)  # servo indices; default (5,6,7,8) = all neck joints
+    half = (lim[:, j, 1] - lim[:, j, 0]) / 2.0  # (N, len(j))
+    norm = actions[:, j].abs() / half.clamp(min=1e-3)
+    excess = torch.clamp(norm - deadband, min=0.0)
+    cost = excess.sum(dim=-1)
+    gate = _roulade_completion_gate(env, gate_lo, gate_hi, require_head=True)
+    return cost * gate
+
+
+# ── Compact roulade diag metrics (cfg.metrics -> Episode_Metrics/diag/*) ──────
+# Measurement-only. Per-env (B,) tensors; MetricsManager reduces them.
+
+
+def roulade_diag_omega_peak(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """Peak |ω_fwd| over the episode (whip diagnostic)."""
+    _roulade_state(env)
+    return env._roulade_peak_abs_omega
+
+
+def roulade_diag_omega_at_head(env: ManagerBasedRlEnv) -> torch.Tensor:
+    """ω_fwd at the first crown-latch step (sentinel -1 if never latched)."""
+    _roulade_state(env)
+    return env._roulade_omega_at_head
+
+
+def roulade_diag_dof_limit_hits(env: ManagerBasedRlEnv, group_index: int = 0) -> torch.Tensor:
+    """Cumulative per-episode count of joints in ``group_index`` hitting a limit."""
+    _roulade_state(env)
+    return env._roulade_dof_hits[:, group_index].float()
+
+
+def roulade_diag_stall(
+    env: ManagerBasedRlEnv,
+    eps: float = 0.05,
+    lo_deg: float = 50.0,
+    hi_deg: float = 130.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """1 if the episode ended in the 50-130 deg head-down tripod with |ω| < eps."""
+    _roulade_state(env)
+    asset: Entity = env.scene[asset_cfg.name]
+    omega = torch.nan_to_num(
+        _ROULADE_FWD_SIGN * asset.data.root_link_ang_vel_b[:, 1], nan=0.0
+    ).abs()
+    max_deg = torch.rad2deg(env._roulade_max)
+    stalled = (max_deg >= lo_deg) & (max_deg <= hi_deg) & (omega < eps)
+    return stalled.float()
+
+
+def roulade_diag_launch(env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    """Per-env value of the consolidated roulade_launch term (diag/launch)."""
+    return roulade_launch(env, **kwargs)
+
+
+def roulade_diag_tumble_speed(env: ManagerBasedRlEnv, **kwargs) -> torch.Tensor:
+    """Per-env value of the consolidated roulade_tumble_speed term (diag)."""
+    return roulade_tumble_speed(env, **kwargs)
