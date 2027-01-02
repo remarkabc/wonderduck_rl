@@ -232,6 +232,20 @@ def main() -> None:
         f"  countermovement (min accum): mean={sum(min_deg) / n:.0f} deg  "
         f"min={min(min_deg):.0f} deg"
     )
+    # Post-roll head angle per neck joint (deg from 0; Wonderduck HOME is
+    # neck_pitch 23.6°, head_pitch 20°). The recenter verdict wants all 4
+    # within HEAD_LEVEL_MAX_DEG, so this shows how far off (and which joint).
+    for gi, name in enumerate(_NECK_NAMES):
+        vals = [abs(r["neck_deg"][gi]) for r in rows]
+        print(
+            f"  post-roll |{name}|: mean={sum(vals) / n:5.1f} deg  "
+            f"max={max(vals):5.1f} deg"
+        )
+    head_lvl = sum(1 for r in rows if r["head_level"])
+    print(
+        f"  head_level (all 4 <= {HEAD_LEVEL_MAX_DEG:.0f}°): {head_lvl}/{n} "
+        f"({100 * head_lvl / n:5.1f}%)"
+    )
 
     # Per-episode verdict lines.
     if args.max_print > 0:
@@ -241,12 +255,13 @@ def main() -> None:
                 break
             tag = "YES" if ok else f"NO - {reason}"
             hit = ",".join(str(v) for v in r["neck_hits"])
+            nd = ",".join(f"{v:.0f}" for v in r["neck_deg"])
             lvl = "Y" if r["head_level"] else "N"
             print(
                 f"    ep {idx:03d} latch={'Y' if r['latch'] else 'N'} "
                 f"accum={r['accum_deg']:5.0f}deg peak_w={r['peak_omega']:4.2f} "
-                f"neck_hits=[{hit}] upright={r['upright']:.2f} z={r['z']:.3f} "
-                f"head_level={lvl} -> crown_roulade: {tag}"
+                f"neck_hits=[{hit}] neck_deg=[{nd}] upright={r['upright']:.2f} "
+                f"z={r['z']:.3f} head_level={lvl} -> crown_roulade: {tag}"
             )
 
 

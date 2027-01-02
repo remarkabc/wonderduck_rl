@@ -189,8 +189,8 @@ def make_roulade_config(*, play=False):
             "tol": 1.5,
             "window_lo": math.radians(10.0),
             "window_hi": math.radians(300.0),
-            "omega_whip": 5.0,
-            "whip_weight": 0.5,
+            "omega_whip": 4.5,
+            "whip_weight": 1.0,
         },
     )
     cfg.rewards["roulade_launch"] = RewardTermCfg(

@@ -192,3 +192,19 @@ head recenter 25% (`head_level=N` ~all 224), and a MuJoCo **broadphase overflow*
 - Conditional fallbacks at ~iter 4000–5000 if still failing: whip `omega_whip`
   5.0→4.5; head recenter `head_action_l2` −0.5→−0.8.
 
+### Iteration 3 (after eval of model_3500 / resume_2)
+Trend: peak ω 6.13→6.06→5.90→5.81 (slow), but crown latch **99.1%→85.3%→70.1%**
+(monotonic regression), head recenter stuck (`head_level=N`). Full rotation 100%.
+Diagnosis: head-whip local optimum drift — at ω≈5.8 `roulade_tumble_speed` netted
+≈0 (band +0.47 ≈ whip −0.33), so no downward gradient; the crown regressed as the
+roll dynamics drifted.
+- **Fix**: strengthen the whip tax — `omega_whip` 5.0→**4.5**, `whip_weight`
+  0.5→**1.0** (net now +1.00 @4.5, −0.36 @5.5, −1.22 @5.8: a real downward
+  gradient; omega_whip 4.5 = dev retune-1 level, no apex stall, only 4.0 stalled).
+- Resume from **model_2000** (the 99.1%-crown checkpoint), not model_3500, so
+  de-whip starts from the good-crown state.
+- Open diagnostic: re-eval model_3500/2000 with `nconmax=35` vs `64` to confirm
+  whether the crown regression is the nconmax physics change or pure policy drift.
+- Head recenter: leave for last; if the head settles ~30-40° braced, loosen
+  `HEAD_LEVEL_MAX_DEG` 25°→~35° (HOME neck_pitch is 23.6°, so 25° leaves 1.4°).
+
