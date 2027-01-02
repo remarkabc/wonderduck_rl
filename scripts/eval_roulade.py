@@ -43,7 +43,11 @@ STAND_Z = WONDERDUCK_HOME_BASE_HEIGHT
 PEAK_OMEGA_MAX = 5.5
 UPRIGHT_MIN = 0.9
 Z_TOL = 0.01
-HEAD_LEVEL_MAX_DEG = 25.0
+# Post-roll "head recentered" tolerance from 0° per neck joint. 45° admits the
+# legitimate ~+18° head_pitch forward brace (HOME head_pitch is 20° -> ~38°,
+# which helps stand-up) while still flagging a genuinely thrown-back head
+# (dev's +55/+83° failure). 25° was too strict (only 1.4° above HOME).
+HEAD_LEVEL_MAX_DEG = 45.0
 _NECK_NAMES = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
 
 
