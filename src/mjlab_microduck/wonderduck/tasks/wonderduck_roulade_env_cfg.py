@@ -193,9 +193,15 @@ def make_roulade_config(*, play=False):
             "whip_weight": 1.0,
         },
     )
+    # Iteration 7: launch 4.0 -> 6.0. The head tweaks (Iterations 5-6) only
+    # chased the symptom. The root cause is the dead launch: diag/launch ~0.008
+    # (countermovement -1 deg) — the legs never push, so the policy whips the
+    # head (peak w 5.36) and over-tucks it (head_pitch 44.5 deg) to substitute
+    # for the missing momentum. Strengthen the leg push so momentum comes from
+    # the legs, not the head.
     cfg.rewards["roulade_launch"] = RewardTermCfg(
         func=microduck_mdp.roulade_launch,
-        weight=4.0,
+        weight=6.0,
         params={
             "feet_sensor_name": "feet_ground_contact",
             "angle_lo": 0.0,
@@ -245,13 +251,13 @@ def make_roulade_config(*, play=False):
     )
 
     # 5. Wonderduck standing height + head-pivot retune on the kept terms.
-    # Iteration 6: head_pivot 2.0 -> 2.5. The 2.0 anchor let the crown crash to
-    # 56.7% by iter 5000 as the élan annealed; the 3.0 run held 78.1% but
-    # over-tucked to a 55° head_pitch. 2.5 is the middle: recover the crown
-    # without the full 3.0 tuck, with head_action_l2 -1.5 (above) holding the
+    # Iteration 7: head_pivot REVERTED 2.5 -> 2.0. The 2.5 bump (Iteration 6)
+    # over-tucked (head_pitch 44.5 deg) and cut the recenter to 62.9% without
+    # helping the crown (66.5%). Back to the recipe anchor; the momentum fix is
+    # now on roulade_launch (6.0, above), and head_action_l2 -1.5 holds the
     # post-roll recenter.
     # See docs/plans/2027-01-02-crown-roulade-training.md.
-    cfg.rewards["roulade_head_pivot"].weight = 2.5
+    cfg.rewards["roulade_head_pivot"].weight = 2.0
     cfg.rewards["roulade_head_pivot"].params["rate_norm"] = 1.0
     cfg.rewards["roulade_head_pivot"].params["angle_lo"] = math.radians(15.0)
     cfg.rewards["roulade_stand_tax"].params["target_height"] = z

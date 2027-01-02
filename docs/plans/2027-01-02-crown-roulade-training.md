@@ -310,3 +310,34 @@ falling after the anneal completes (64.3% → 42.4%). The root deficit is moment
 - **Caveat:** crown likely still short of 85% — the deeper lever is the **launch**
   (leg power), not another head_pivot bump. Watch `diag/launch` and peak ω.
 
+### Iteration 7 (after eval of resume_7/model_4000)
+
+The Iteration 6 head-pivot bump over-tucked and **hurt the recenter** without
+helping the crown:
+
+| metric | resume_6 @4250 (pivot 2.0, l2 −0.8) | resume_7 @4000 (pivot 2.5, l2 −1.5) |
+|---|---|---|
+| crown latch | 70.5% | **66.5%** |
+| head recenter (≤45°) | 96.9% | **62.9%** |
+| head_pitch | 40.5° | **44.5°** (max 52.5°) |
+| head-whip | 23.7% | **15.2%** |
+| verdict | 44.6% | 27.7% |
+
+`head_pivot` 2.5 added ~4° of tuck and `head_action_l2` −1.5 did not compensate
+(recenter −34pp). Both head-weight iterations (5, 6) only chased the symptom; the
+root cause is the **dead launch** — `diag/launch` ≈ 0.008, countermovement −1°.
+The legs never push, so the policy whips the head (peak ω 5.36) and over-tucks it
+(44.5°) to substitute for missing momentum.
+
+- **Fix (`wonderduck_roulade_env_cfg.py`):**
+  1. `roulade_launch` **4.0 → 6.0** — force the leg push so momentum comes from
+     the legs, not the head.
+  2. `roulade_head_pivot` **2.5 → 2.0** (revert the recenter-damaging bump).
+  3. Keep `roulade_head_action_l2` −1.5 and the gentle anneal.
+- **Resume from `model_3250.pt`**; re-eval ~4250 / ~5500 / ~7000.
+- **Expected:** recenter ≥95% (pivot 2.0 + l2 −1.5), crown improves via leg power.
+- **Caveat:** launch is the right lever but not guaranteed — if the policy can't
+  discover the leg push at weight 6.0, the fallback is to slow the anneal further
+  or train the base longer at full élan before annealing (dev converged ~9750
+  iters vs our 3250).
+
